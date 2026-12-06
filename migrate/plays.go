@@ -32,15 +32,15 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	}
 
 	// imports cover one user, and former artist names are stored as the current one
-	aliases, err := db.GetArtistAliases(plays[0].UserId)
+	names, err := db.LoadArtistNames(plays[0].UserId)
 	if err != nil {
 		return 0, err
 	}
 	for i := range plays {
-		plays[i].Artist = db.CanonicalArtist(aliases, plays[i].Artist)
+		plays[i].Artist = names.Canonical(plays[i].Artist)
 	}
 
-	artistIdMap, err := resolvePlayArtistIds(plays)
+	artistIdMap, err := resolvePlayArtistIds(plays, names)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error resolving artist IDs: %v\n", err)
 		return 0, err
@@ -49,7 +49,7 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	rows := make([][]any, 0, len(plays))
 	for _, p := range plays {
 		var artistIds []int
-		for _, name := range parseArtistString(p.Artist) {
+		for _, name := range names.Split(p.Artist) {
 			if ids, ok := artistIdMap[name]; ok {
 				artistIds = append(artistIds, ids...)
 			}
@@ -112,10 +112,10 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	return int(tag.RowsAffected()), nil
 }
 
-func resolvePlayArtistIds(plays []Play) (map[string][]int, error) {
+func resolvePlayArtistIds(plays []Play, names db.ArtistNames) (map[string][]int, error) {
 	artistIdMap := make(map[string][]int)
 	for _, p := range plays {
-		for _, name := range parseArtistString(p.Artist) {
+		for _, name := range names.Split(p.Artist) {
 			if _, exists := artistIdMap[name]; !exists {
 				artistId, _, err := db.GetOrCreateArtist(p.UserId, name)
 				if err != nil {

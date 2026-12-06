@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"muzi/db"
@@ -27,6 +26,8 @@ type Scrobble struct {
 	MsPlayed  int
 	Platform  string
 	Source    string
+	// Artist names one artist even if it contains a comma, for sources that list artists apart
+	SingleArtist bool
 }
 
 type NowPlaying struct {
@@ -113,11 +114,20 @@ func GetUserBySessionKey(sessionKey string) (int, string, error) {
 }
 
 func SaveScrobble(scrobble Scrobble) error {
-	aliases, err := db.GetArtistAliases(scrobble.UserId)
+	names, err := db.LoadArtistNames(scrobble.UserId)
 	if err != nil {
 		return err
 	}
-	scrobble.Artist = db.CanonicalArtist(aliases, scrobble.Artist)
+	var artistNames []string
+	if scrobble.SingleArtist {
+		scrobble.Artist = names.Resolve(scrobble.Artist)
+		if scrobble.Artist != "" {
+			artistNames = []string{scrobble.Artist}
+		}
+	} else {
+		scrobble.Artist = names.Canonical(scrobble.Artist)
+		artistNames = names.Split(scrobble.Artist)
+	}
 
 	exists, err := checkDuplicate(
 		scrobble.UserId,
@@ -132,7 +142,6 @@ func SaveScrobble(scrobble Scrobble) error {
 		return fmt.Errorf("duplicate scrobble")
 	}
 
-	artistNames := parseArtistString(scrobble.Artist)
 	artistIds, err := getOrCreateArtists(scrobble.UserId, artistNames)
 	if err != nil {
 		return err
@@ -184,21 +193,6 @@ func SaveScrobble(scrobble Scrobble) error {
 		return err
 	}
 	return nil
-}
-
-func parseArtistString(artist string) []string {
-	if artist == "" {
-		return nil
-	}
-	// TODO: split using the current user's settings.artist_delimiters instead of only ","
-	var artists []string
-	for _, a := range strings.Split(artist, ",") {
-		a = strings.TrimSpace(a)
-		if a != "" {
-			artists = append(artists, a)
-		}
-	}
-	return artists
 }
 
 func getOrCreateArtists(userId int, artistNames []string) ([]int, error) {
@@ -492,7 +486,7 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	aliases, err := db.GetArtistAliases(userId)
+	names, err := db.LoadArtistNames(userId)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -502,13 +496,13 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 			p.song = *edit.SongName
 		}
 		if edit.Artist != nil {
-			p.artist = db.CanonicalArtist(aliases, *edit.Artist)
+			p.artist = names.Canonical(*edit.Artist)
 		}
 		if edit.Album != nil {
 			p.album = *edit.Album
 		}
 
-		artistIds, err := getOrCreateArtists(userId, parseArtistString(p.artist))
+		artistIds, err := getOrCreateArtists(userId, names.Split(p.artist))
 		if err != nil {
 			return updated, skipped, err
 		}

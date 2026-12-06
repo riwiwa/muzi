@@ -210,7 +210,6 @@
     request('PATCH', '/api/' + entity + '/' + editForm.dataset.id + '/batch', data)
       .then(function (res) { return res.json(); })
       .then(function (r) {
-        if (r.skipped) alert(plays(r.skipped) + ' kept their old artist name because they would duplicate an existing play.');
         // a renamed song or artist lives at a new URL
         if (entity === 'song' && r.artist && r.title && r.username) {
           window.location.href = '/profile/' + r.username + '/song/' +
@@ -224,10 +223,19 @@
       .catch(function (err) {
         if (err.status === 409 && mergePrompt) {
           var c = JSON.parse(err.message);
-          $('#mergeText').textContent = '\u201c' + c.conflict.name + '\u201d already exists with ' +
-            plays(c.conflict.plays) + ' (this one has ' + plays(c.plays) + '). Merge them? Their plays, ' +
-            'albums and songs are combined under the artist you keep, which also keeps its own image, ' +
-            'bio and IDs, filling in any it lacks from the other.';
+          var dupes = c.duplicates ? ' ' + plays(c.duplicates) + (c.duplicates === 1 ? ' is' : ' are') +
+            ' the same listen saved under both names and will be removed, keeping one of each.' : '';
+          if (c.conflict) {
+            $('#mergeText').textContent = '\u201c' + c.conflict.name + '\u201d already exists with ' +
+              plays(c.conflict.plays) + ' (this one has ' + plays(c.plays) + '). Merge them? Their plays, ' +
+              'albums and songs are combined under the artist you keep, which also keeps its own image, ' +
+              'bio and IDs, filling in any it lacks from the other.' + dupes;
+          } else {
+            $('#mergeText').textContent = 'Renaming makes some plays match ones already saved under the new name.' + dupes;
+          }
+          $$('[data-merge]', mergePrompt).forEach(function (btn) {
+            btn.hidden = (btn.dataset.merge === 'rename') === Boolean(c.conflict);
+          });
           mergePrompt.hidden = false;
           return;
         }

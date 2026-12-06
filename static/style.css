@@ -1124,6 +1124,7 @@ code {
 .modal-hint { margin: 0; font-size: 13px; color: var(--faint); }
 .modal-buttons { display: flex; gap: 8px; margin-top: 6px; }
 .modal-buttons .reset-image-btn { margin-right: auto; }
+#mergePrompt button[hidden] { display: none; }
 
 /* artist bio */
 .bio {

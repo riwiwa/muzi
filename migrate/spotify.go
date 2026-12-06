@@ -73,8 +73,9 @@ func ImportSpotify(tracks []SpotifyTrack,
 	// Send initial progress update
 	sendProgressUpdate(progressChan, 0, 0, totalBatches, totalImported, "running")
 
-	// former artist names are stored as the current one, so they match plays already saved
-	aliases, err := db.GetArtistAliases(userId)
+	// each play names one artist, even if it contains a comma; former names are stored as the
+	// current one, so they match plays already saved
+	names, err := db.LoadArtistNames(userId)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading artist aliases: %v\n", err)
 		if progressChan != nil {
@@ -83,7 +84,7 @@ func ImportSpotify(tracks []SpotifyTrack,
 		return
 	}
 	for i := range tracks {
-		tracks[i].Artist = db.CanonicalArtist(aliases, tracks[i].Artist)
+		tracks[i].Artist = names.Resolve(tracks[i].Artist)
 	}
 
 	for batchStart < totalTracks {
@@ -250,37 +251,15 @@ func resolveArtistIds(userId int, tracks []SpotifyTrack) (map[string][]int, erro
 	artistIdMap := make(map[string][]int)
 
 	for _, track := range tracks {
-		trackKey := createTrackKey(track)
-		artistNames := parseArtistString(track.Artist)
-
-		var artistIds []int
-		for _, name := range artistNames {
-			artistId, _, err := db.GetOrCreateArtist(userId, name)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error creating artist %s: %v\n", name, err)
-				continue
-			}
-			artistIds = append(artistIds, artistId)
+		artistId, _, err := db.GetOrCreateArtist(userId, track.Artist)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error creating artist %s: %v\n", track.Artist, err)
+			continue
 		}
-
-		artistIdMap[trackKey] = artistIds
+		artistIdMap[createTrackKey(track)] = []int{artistId}
 	}
 
 	return artistIdMap, nil
-}
-
-func parseArtistString(artist string) []string {
-	if artist == "" {
-		return nil
-	}
-	var artists []string
-	for _, a := range strings.Split(artist, ",") {
-		a = strings.TrimSpace(a)
-		if a != "" {
-			artists = append(artists, a)
-		}
-	}
-	return artists
 }
 
 // Get the min/max timestamp range for a batch of tracks

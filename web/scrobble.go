@@ -98,12 +98,12 @@ func scrobbleSubmitHandler() http.HandlerFunc {
 }
 
 func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (int, error) {
-	aliases, err := db.GetArtistAliases(userId)
+	names, err := db.LoadArtistNames(userId)
 	if err != nil {
 		return 0, err
 	}
 	for i := range tracks {
-		tracks[i].Artist = db.CanonicalArtist(aliases, tracks[i].Artist)
+		tracks[i].Artist = names.Canonical(tracks[i].Artist)
 	}
 
 	artistIdMap := make(map[string][]int)
@@ -113,7 +113,7 @@ func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (i
 			continue
 		}
 
-		artistNames := parseArtistString(track.Artist)
+		artistNames := names.Split(track.Artist)
 		var artistIds []int
 		for _, name := range artistNames {
 			artistId, _, err := db.GetOrCreateArtist(userId, name)
@@ -174,18 +174,4 @@ func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (i
 	}
 
 	return imported, nil
-}
-
-func parseArtistString(artist string) []string {
-	if artist == "" {
-		return nil
-	}
-	var artists []string
-	for _, a := range strings.Split(artist, ",") {
-		a = strings.TrimSpace(a)
-		if a != "" {
-			artists = append(artists, a)
-		}
-	}
-	return artists
 }

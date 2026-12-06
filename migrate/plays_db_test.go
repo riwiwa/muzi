@@ -78,7 +78,7 @@ func TestReimportAfterMerge(t *testing.T) {
 	}
 	tracks := []SpotifyTrack{
 		{Timestamp: at.Add(4 * time.Hour), Played: 60000, Name: "Halo", Artist: "Beyonce"},
-		{Timestamp: at.Add(5 * time.Hour), Played: 60000, Name: "Crazy", Artist: "Beyonce, Jay-Z"},
+		{Timestamp: at.Add(5 * time.Hour), Played: 60000, Name: "Crazy", Artist: "Beyonce"},
 	}
 	ImportSpotify(slices.Clone(tracks), user, nil)
 	if n := countPlays(t, user); n != 6 {
@@ -87,12 +87,12 @@ func TestReimportAfterMerge(t *testing.T) {
 
 	from, _ := db.GetArtistByName(user, "Beyonce")
 	to, _ := db.GetArtistByName(user, "Beyoncé")
-	if _, err := db.MergeArtists(user, from.Id, to.Id, "Beyoncé"); err != nil {
+	if _, err := db.MergeArtists(user, from.Id, to.Id, "Beyoncé", db.RemoveDuplicates); err != nil {
 		t.Fatal(err)
 	}
 
 	// plays saved before the merge read the same as plays saved after it
-	aliases, err := db.GetArtistAliases(user)
+	names, err := db.LoadArtistNames(user)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestReimportAfterMerge(t *testing.T) {
 		var got string
 		db.Pool.QueryRow(context.Background(),
 			"SELECT artist FROM history WHERE user_id = $1 AND timestamp = $2", user, p.Timestamp).Scan(&got)
-		if want := db.CanonicalArtist(aliases, p.Artist); got != want {
+		if want := names.Canonical(p.Artist); got != want {
 			t.Errorf("play by %q was renamed to %q, but new plays would be saved as %q", p.Artist, got, want)
 		}
 	}
@@ -123,5 +123,21 @@ func TestReimportAfterMerge(t *testing.T) {
 		"SELECT artist FROM history WHERE user_id = $1 AND timestamp = $2", user, newPlay[0].Timestamp).Scan(&artist)
 	if artist != "Beyoncé, Jay-Z" {
 		t.Errorf("new play was saved as %q, want %q", artist, "Beyoncé, Jay-Z")
+	}
+}
+
+// The Spotify export names one artist per play, so a comma in it doesn't split it
+func TestSpotifyImportKeepsCommaNames(t *testing.T) {
+	dbtest.Setup(t)
+	user, _ := dbtest.CreateUser(t)
+	at := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	ImportSpotify([]SpotifyTrack{{Timestamp: at, Played: 60000, Name: "EARFQUAKE", Artist: "Tyler, The Creator"}}, user, nil)
+
+	var names []string
+	db.Pool.QueryRow(context.Background(),
+		`SELECT array_agg(a.name) FROM history h JOIN artists a ON a.id = ANY(h.artist_ids)
+		WHERE h.user_id = $1`, user).Scan(&names)
+	if !slices.Equal(names, []string{"Tyler, The Creator"}) {
+		t.Errorf("imported play credited %q, want one artist", names)
 	}
 }

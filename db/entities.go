@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgtype"
@@ -47,33 +45,37 @@ type Song struct {
 }
 
 func GetOrCreateArtist(userId int, name string) (int, bool, error) {
+	id, created, err := getOrCreateArtist(context.Background(), Pool, userId, name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating artist: %v\n", err)
+	}
+	return id, created, err
+}
+
+func getOrCreateArtist(ctx context.Context, q querier, userId int, name string) (int, bool, error) {
 	if name == "" {
 		return 0, false, nil
 	}
 
 	var id int
-	err := Pool.QueryRow(context.Background(),
-		"SELECT id FROM artists WHERE user_id = $1 AND name = $2",
-		userId, name).Scan(&id)
+	err := q.QueryRow(ctx, "SELECT id FROM artists WHERE user_id = $1 AND name = $2", userId, name).Scan(&id)
 	if err == nil {
 		return id, false, nil
 	}
 
 	// a name the user renamed or merged away belongs to the artist it became
-	err = Pool.QueryRow(context.Background(),
-		"SELECT artist_id FROM artist_aliases WHERE user_id = $1 AND name = $2",
+	err = q.QueryRow(ctx, "SELECT artist_id FROM artist_aliases WHERE user_id = $1 AND name = $2",
 		userId, name).Scan(&id)
 	if err == nil {
 		return id, false, nil
 	}
 
-	err = Pool.QueryRow(context.Background(),
+	err = q.QueryRow(ctx,
 		`INSERT INTO artists (user_id, name) VALUES ($1, $2)
 		ON CONFLICT (user_id, name) DO UPDATE SET name = EXCLUDED.name
 		RETURNING id`,
 		userId, name).Scan(&id)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating artist: %v\n", err)
 		return 0, false, err
 	}
 	return id, true, nil
@@ -799,14 +801,28 @@ func GetSongStats(userId, songId int) (int, error) {
 var (
 	ErrArtistNotFound  = errors.New("artist not found")
 	ErrArtistNameTaken = errors.New("another artist already has that name")
+	ErrDuplicatePlays  = errors.New("some plays would become duplicates")
+)
+
+// What a rename or merge does about plays that would become duplicates: the same listen saved
+// under two spellings of the artist, which would read the same (same song, artist and time)
+type DuplicatePlays int
+
+const (
+	// change nothing and return ErrDuplicatePlays with their count, if there are any
+	AbortOnDuplicates DuplicatePlays = iota
+	// delete all but one of each, keeping the one with a play length, then the first saved
+	RemoveDuplicates
+	// change nothing, only count them
+	CountDuplicates
 )
 
 // Moves everything filed under one of a user's artists to another, deletes the first and names
 // the one kept. Albums and songs the two share are folded together, and the kept artist takes
 // over any image, bio or IDs it lacks. Plays scrobbled under either old name are renamed too,
-// except ones that would duplicate an existing play (same song and time), which are counted as
-// skipped and keep their old artist text.
-func MergeArtists(userId, fromArtistId, toArtistId int, name string) (skipped int, err error) {
+// handling the duplicates that creates as dup says. Returns how many plays were (or would be)
+// removed as duplicates.
+func MergeArtists(userId, fromArtistId, toArtistId int, name string, dup DuplicatePlays) (int, error) {
 	ctx := context.Background()
 	if fromArtistId == toArtistId {
 		return 0, errors.New("cannot merge an artist into itself")
@@ -817,21 +833,31 @@ func MergeArtists(userId, fromArtistId, toArtistId int, name string) (skipped in
 	}
 	defer tx.Rollback(ctx)
 
-	var oldNames []string
 	rows, err := tx.Query(ctx,
 		"SELECT name FROM artists WHERE user_id = $1 AND id IN ($2, $3) FOR UPDATE",
 		userId, fromArtistId, toArtistId)
 	if err != nil {
 		return 0, err
 	}
-	oldNames, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	oldNames, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return 0, err
 	}
 	if len(oldNames) != 2 {
 		return 0, ErrArtistNotFound
 	}
+	if err := mergeArtistsTx(ctx, tx, userId, fromArtistId, toArtistId); err != nil {
+		return 0, err
+	}
+	removed, err := renameArtistTx(ctx, tx, userId, toArtistId, oldNames, name, dup)
+	if err != nil {
+		return removed, err
+	}
+	return removed, finish(ctx, tx, dup)
+}
 
+// Moves one artist's albums, songs and play credits to another and deletes it; see MergeArtists
+func mergeArtistsTx(ctx context.Context, tx pgx.Tx, userId, fromArtistId, toArtistId int) error {
 	// each song's (artist, album) once the merge is done, with the duplicates that creates
 	// pointed at one song to keep, preferring the kept artist's own
 	all := []any{userId, fromArtistId, toArtistId}
@@ -889,27 +915,31 @@ func MergeArtists(userId, fromArtistId, toArtistId int, name string) (skipped in
 				spotify_id = COALESCE(NULLIF(t.spotify_id, ''), f.spotify_id),
 				musicbrainz_id = COALESCE(NULLIF(t.musicbrainz_id, ''), f.musicbrainz_id)
 			FROM artists f WHERE t.user_id = $1 AND t.id = $3 AND f.id = $2`, all},
+		{"moving aliases", `UPDATE artist_aliases SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
 		{"deleting the merged artist", `DELETE FROM artists WHERE user_id = $1 AND id = $2`, all[:2]},
+		// so another merge can run in the same transaction
+		{"cleaning up", `DROP TABLE merge_songs`, nil},
 	}
 	for _, s := range steps {
 		if _, err := tx.Exec(ctx, s.sql, s.args...); err != nil {
-			return 0, fmt.Errorf("%s: %w", s.what, err)
+			return fmt.Errorf("%s: %w", s.what, err)
 		}
 	}
-
-	_, err = tx.Exec(ctx, "UPDATE artist_aliases SET artist_id = $1 WHERE artist_id = $2", toArtistId, fromArtistId)
-	if err != nil {
-		return 0, fmt.Errorf("moving aliases: %w", err)
-	}
-	if skipped, err = renameArtistTx(ctx, tx, userId, toArtistId, oldNames, name); err != nil {
-		return 0, err
-	}
-	return skipped, tx.Commit(ctx)
+	return nil
 }
 
-// Renames one of a user's artists, and their plays scrobbled under its old name (see MergeArtists
-// for skipped). Scrobbles still using the old name are filed under it from now on.
-func RenameArtist(userId, artistId int, name string) (skipped int, err error) {
+// Commits a rename or merge, unless it was only counting duplicates
+func finish(ctx context.Context, tx pgx.Tx, dup DuplicatePlays) error {
+	if dup == CountDuplicates {
+		return nil
+	}
+	return tx.Commit(ctx)
+}
+
+// Renames one of a user's artists, and their plays scrobbled under its old name, handling plays
+// that become duplicates as dup says (see MergeArtists). Scrobbles still using the old name are
+// filed under the artist from now on.
+func RenameArtist(userId, artistId int, name string, dup DuplicatePlays) (int, error) {
 	ctx := context.Background()
 	tx, err := Pool.Begin(ctx)
 	if err != nil {
@@ -929,17 +959,17 @@ func RenameArtist(userId, artistId int, name string) (skipped int, err error) {
 	if oldName == name {
 		return 0, nil
 	}
-	if skipped, err = renameArtistTx(ctx, tx, userId, artistId, []string{oldName}, name); err != nil {
-		return 0, err
+	removed, err := renameArtistTx(ctx, tx, userId, artistId, []string{oldName}, name, dup)
+	if err != nil {
+		return removed, err
 	}
-	return skipped, tx.Commit(ctx)
+	return removed, finish(ctx, tx, dup)
 }
 
-// Gives an artist its new name, keeps the old ones as aliases and renames plays scrobbled under
-// them; of plays that would collide with an existing one or each other, only the first is renamed
+// Gives an artist its new name, keeps the old ones as aliases and rewrites plays naming them
 func renameArtistTx(ctx context.Context, tx pgx.Tx, userId, artistId int, oldNames []string,
-	name string) (skipped int, err error) {
-	_, err = tx.Exec(ctx, "UPDATE artists SET name = $1 WHERE id = $2", name, artistId)
+	name string, dup DuplicatePlays) (int, error) {
+	_, err := tx.Exec(ctx, "UPDATE artists SET name = $1 WHERE id = $2", name, artistId)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return 0, ErrArtistNameTaken
@@ -961,94 +991,86 @@ func renameArtistTx(ctx context.Context, tx pgx.Tx, userId, artistId int, oldNam
 		return 0, fmt.Errorf("saving aliases: %w", err)
 	}
 
-	// former names only, so the count of plays left under one is right
-	former := []string{}
-	for _, n := range oldNames {
-		if n != name {
-			former = append(former, n)
-		}
-	}
-	_, err = tx.Exec(ctx,
-		`WITH renamed AS (
-			SELECT id, song_name, timestamp, `+canonicalArtistSQL+` AS artist
-			FROM history
-			WHERE user_id = $1 AND `+hasArtistSQL+`
-		), firsts AS (
-			SELECT DISTINCT ON (song_name, timestamp, artist) * FROM renamed
-			ORDER BY song_name, timestamp, artist, id
-		)
-		UPDATE history h SET artist = f.artist FROM firsts f
-		WHERE h.id = f.id AND NOT EXISTS (
-			SELECT 1 FROM history o
-			WHERE o.user_id = $1 AND o.song_name = f.song_name AND o.artist = f.artist AND o.timestamp = f.timestamp)`,
-		userId, former, name)
+	removed, err := rewritePlayArtists(ctx, tx, userId, oldNames)
 	if err != nil {
 		return 0, fmt.Errorf("renaming plays: %w", err)
 	}
-	err = tx.QueryRow(ctx, "SELECT count(*) FROM history WHERE user_id = $1 AND "+hasArtistSQL,
-		userId, former).Scan(&skipped)
-	return skipped, err
+	if removed > 0 && dup == AbortOnDuplicates {
+		return removed, ErrDuplicatePlays
+	}
+	return removed, nil
 }
 
-// SQL versions of CanonicalArtist for a history row, with the former names in $2 and the
-// current name in $3. They must split, trim and join exactly as it does, or plays saved before
-// and after a rename would stop matching as duplicates.
-const (
-	artistPartsSQL     = `unnest(string_to_array(artist, ',')) WITH ORDINALITY u(part, i)`
-	hasArtistSQL       = `EXISTS (SELECT 1 FROM ` + artistPartsSQL + ` WHERE btrim(part, E' \t\n\r') = ANY($2))`
-	canonicalArtistSQL = `array_to_string(ARRAY(
-		SELECT n FROM (
-			SELECT CASE WHEN btrim(part, E' \t\n\r') = ANY($2) THEN $3 ELSE btrim(part, E' \t\n\r') END AS n, i
-			FROM ` + artistPartsSQL + `
-		) parts
-		WHERE n <> '' GROUP BY n ORDER BY min(i)), ', ')`
-)
+// Rewrites the artist text of plays mentioning any of names as it would be saved now (see
+// ArtistNames.Canonical), deleting all but one of any plays that then read the same. Returns how
+// many were deleted.
+func rewritePlayArtists(ctx context.Context, tx pgx.Tx, userId int, names []string) (int, error) {
+	artistNames, err := loadArtistNames(ctx, tx, userId)
+	if err != nil {
+		return 0, err
+	}
+	patterns := make([]string, len(names))
+	for i, n := range names {
+		patterns[i] = "%" + escapeLike(n) + "%"
+	}
+	rows, err := tx.Query(ctx, "SELECT id, artist FROM history WHERE user_id = $1 AND artist LIKE ANY($2)",
+		userId, patterns)
+	if err != nil {
+		return 0, err
+	}
+	var ids []int
+	var texts []string
+	for rows.Next() {
+		var id int
+		var text string
+		if err := rows.Scan(&id, &text); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if canonical := artistNames.Canonical(text); canonical != text {
+			ids = append(ids, id)
+			texts = append(texts, canonical)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
 
-// The user's former artist names (renamed or merged away), each mapped to its artist's current name
-func GetArtistAliases(userId int) (map[string]string, error) {
-	rows, err := Pool.Query(context.Background(),
-		`SELECT al.name, a.name FROM artist_aliases al JOIN artists a ON a.id = al.artist_id
-		WHERE al.user_id = $1`,
+	_, err = tx.Exec(ctx,
+		`CREATE TEMP TABLE play_rewrites ON COMMIT DROP AS
+		SELECT * FROM unnest($1::int[], $2::text[]) AS r(id, artist)`,
+		ids, texts)
+	if err != nil {
+		return 0, err
+	}
+	// each rewritten play with any plays (rewritten or not) it would then read the same as
+	tag, err := tx.Exec(ctx,
+		`WITH plays AS (
+			SELECT h.id, h.song_name, h.timestamp, COALESCE(r.artist, h.artist) AS artist, h.ms_played
+			FROM history h LEFT JOIN play_rewrites r ON r.id = h.id
+			WHERE h.user_id = $1 AND (r.id IS NOT NULL OR EXISTS (
+				SELECT 1 FROM play_rewrites r2 JOIN history h2 ON h2.id = r2.id
+				WHERE h2.song_name = h.song_name AND h2.timestamp = h.timestamp AND r2.artist = h.artist))
+		), ranked AS (
+			SELECT id, row_number() OVER (PARTITION BY song_name, timestamp, artist
+				ORDER BY COALESCE(ms_played, 0) > 0 DESC, id) AS n
+			FROM plays
+		)
+		DELETE FROM history WHERE id IN (SELECT id FROM ranked WHERE n > 1)`,
 		userId)
 	if err != nil {
-		return nil, err
+		return 0, fmt.Errorf("removing duplicates: %w", err)
 	}
-	defer rows.Close()
-	aliases := map[string]string{}
-	for rows.Next() {
-		var alias, name string
-		if err := rows.Scan(&alias, &name); err != nil {
-			return nil, err
-		}
-		aliases[alias] = name
+	_, err = tx.Exec(ctx, "UPDATE history h SET artist = r.artist FROM play_rewrites r WHERE h.id = r.id")
+	if err != nil {
+		return 0, err
 	}
-	return aliases, rows.Err()
-}
-
-// Rewrites a scrobbled artist string so former names read as their artist's current name,
-// splitting several artists on commas like scrobbling does. Text without a former name is
-// returned as is; text with one is rejoined with ", " and listed artists only once, the same way
-// renaming an artist rewrites plays already saved, so duplicate plays still match.
-func CanonicalArtist(aliases map[string]string, artist string) string {
-	parts := strings.Split(artist, ",")
-	changed := false
-	for i, part := range parts {
-		parts[i] = strings.Trim(part, " \t\n\r")
-		if name, ok := aliases[parts[i]]; ok {
-			parts[i] = name
-			changed = true
-		}
-	}
-	if !changed {
-		return artist
-	}
-	var names []string
-	for _, n := range parts {
-		if n != "" && !slices.Contains(names, n) {
-			names = append(names, n)
-		}
-	}
-	return strings.Join(names, ", ")
+	_, err = tx.Exec(ctx, "DROP TABLE play_rewrites")
+	return int(tag.RowsAffected()), err
 }
 
 // A page of a user's full history, newest first, with each play's artwork

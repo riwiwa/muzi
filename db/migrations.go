@@ -28,6 +28,7 @@ var migrations = []migration{
 			UPDATE albums SET cover_source = 'custom' WHERE cover_url IS NOT NULL AND cover_source IS NULL;`)
 		return err
 	}},
+	{2, "rejoin artist names with commas that Spotify imports split apart", repairSplitArtists},
 }
 
 // Applies any migrations that haven't run yet, in version order

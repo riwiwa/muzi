@@ -434,13 +434,14 @@ func checkRecentPlays(userId int, accessToken string) error {
 		}
 
 		scrobbles = append(scrobbles, Scrobble{
-			UserId:    userId,
-			Timestamp: ts,
-			SongName:  item.Track.Name,
-			Artist:    artistName,
-			Album:     item.Track.Album.Name,
-			MsPlayed:  item.Track.DurationMs,
-			Platform:  "spotify",
+			UserId:       userId,
+			Timestamp:    ts,
+			SongName:     item.Track.Name,
+			Artist:       artistName,
+			Album:        item.Track.Album.Name,
+			MsPlayed:     item.Track.DurationMs,
+			Platform:     "spotify",
+			SingleArtist: true,
 		})
 	}
 
@@ -547,13 +548,14 @@ func checkAndScrobbleHalfway(userId int, currentTrack *SpotifyTrack, progressMs 
 					msPlayed = lastTrack.DurationMs
 				}
 				scrobble := Scrobble{
-					UserId:    userId,
-					Timestamp: lastTrack.UpdatedAt,
-					SongName:  lastTrack.SongName,
-					Artist:    lastTrack.Artist,
-					Album:     lastTrack.AlbumName,
-					MsPlayed:  msPlayed,
-					Platform:  "spotify",
+					UserId:       userId,
+					Timestamp:    lastTrack.UpdatedAt,
+					SongName:     lastTrack.SongName,
+					Artist:       lastTrack.Artist,
+					Album:        lastTrack.AlbumName,
+					MsPlayed:     msPlayed,
+					Platform:     "spotify",
+					SingleArtist: true,
 				}
 				SaveScrobble(scrobble)
 			}

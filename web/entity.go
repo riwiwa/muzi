@@ -310,43 +310,65 @@ func songPageHandler() http.HandlerFunc {
 	}
 }
 
-// Renames an artist from an edit. When another of the user's artists already has the name, it
-// answers 409 with that artist so the user can choose, unless merge already says which of the two
-// to keep ("this" or "other"). Returns the plays left under an old name (see db.MergeArtists), and
-// false if it has written an error response.
-func renameArtist(w http.ResponseWriter, artist db.Artist, name, merge string) (skipped int, ok bool) {
+// Renames an artist from an edit. When that needs the user's say, it answers 409 instead: when
+// another of their artists already has the name, with that artist and how many plays merging
+// would remove as duplicates, or when plain renaming would remove some. merge carries their
+// answer: "this" or "other" for the artist to keep, or "rename" to go ahead. Returns false if it
+// has written a response.
+func renameArtist(w http.ResponseWriter, artist db.Artist, name, merge string) bool {
 	if name == "" || name == artist.Name {
-		return 0, true
+		return true
 	}
-	skipped, err := db.RenameArtist(artist.UserId, artist.Id, name)
-	if errors.Is(err, db.ErrArtistNameTaken) {
-		var other db.Artist
+	conflict := func(body map[string]any) bool {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(body)
+		return false
+	}
+
+	var err error
+	var removed int
+	var other db.Artist
+	if merge == "this" || merge == "other" {
 		other, err = db.GetArtistByName(artist.UserId, name)
+		if err == nil && other.Id == artist.Id {
+			err = db.ErrArtistNotFound
+		}
+	}
+	switch {
+	case err != nil:
+	case merge == "this":
+		_, err = db.MergeArtists(artist.UserId, other.Id, artist.Id, name, db.RemoveDuplicates)
+	case merge == "other":
+		_, err = db.MergeArtists(artist.UserId, artist.Id, other.Id, name, db.RemoveDuplicates)
+	case merge == "rename":
+		_, err = db.RenameArtist(artist.UserId, artist.Id, name, db.RemoveDuplicates)
+	default:
+		removed, err = db.RenameArtist(artist.UserId, artist.Id, name, db.AbortOnDuplicates)
+		if errors.Is(err, db.ErrDuplicatePlays) {
+			return conflict(map[string]any{"duplicates": removed})
+		}
+	}
+	if errors.Is(err, db.ErrArtistNameTaken) {
+		if other, err = db.GetArtistByName(artist.UserId, name); err == nil {
+			removed, err = db.MergeArtists(artist.UserId, artist.Id, other.Id, name, db.CountDuplicates)
+		}
 		if err == nil {
-			switch merge {
-			case "this":
-				skipped, err = db.MergeArtists(artist.UserId, other.Id, artist.Id, name)
-			case "other":
-				skipped, err = db.MergeArtists(artist.UserId, artist.Id, other.Id, name)
-			default:
-				plays, _ := db.GetArtistStats(artist.UserId, artist.Id)
-				otherPlays, _ := db.GetArtistStats(artist.UserId, other.Id)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusConflict)
-				json.NewEncoder(w).Encode(map[string]any{
-					"conflict": map[string]any{"name": other.Name, "plays": otherPlays},
-					"plays":    plays,
-				})
-				return 0, false
-			}
+			plays, _ := db.GetArtistStats(artist.UserId, artist.Id)
+			otherPlays, _ := db.GetArtistStats(artist.UserId, other.Id)
+			return conflict(map[string]any{
+				"conflict":   map[string]any{"name": other.Name, "plays": otherPlays},
+				"plays":      plays,
+				"duplicates": removed,
+			})
 		}
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error renaming artist: %v\n", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return 0, false
+		return false
 	}
-	return skipped, true
+	return true
 }
 
 func editArtistHandler() http.HandlerFunc {
@@ -385,7 +407,7 @@ func editArtistHandler() http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if _, ok := renameArtist(w, artist, name, r.Form.Get("merge")); !ok {
+		if !renameArtist(w, artist, name, r.Form.Get("merge")) {
 			return
 		}
 
@@ -661,7 +683,7 @@ func artistInlineEditHandler() http.HandlerFunc {
 				http.Error(w, "Artist not found", http.StatusNotFound)
 				return
 			}
-			if _, ok := renameArtist(w, artist, req.Value, ""); !ok {
+			if !renameArtist(w, artist, req.Value, "") {
 				return
 			}
 		case "bio":
@@ -763,14 +785,13 @@ func artistBatchEditHandler() http.HandlerFunc {
 			http.Error(w, updateErr.Error(), http.StatusInternalServerError)
 			return
 		}
-		skipped, ok := renameArtist(w, artist, name, req.Merge)
-		if !ok {
+		if !renameArtist(w, artist, name, req.Merge) {
 			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
-			"success": "true", "username": username, "name": name, "skipped": skipped,
+			"success": "true", "username": username, "name": name,
 		})
 	}
 }
