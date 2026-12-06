@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgtype"
@@ -959,23 +961,94 @@ func renameArtistTx(ctx context.Context, tx pgx.Tx, userId, artistId int, oldNam
 		return 0, fmt.Errorf("saving aliases: %w", err)
 	}
 
+	// former names only, so the count of plays left under one is right
+	former := []string{}
+	for _, n := range oldNames {
+		if n != name {
+			former = append(former, n)
+		}
+	}
 	_, err = tx.Exec(ctx,
-		`UPDATE history h SET artist = $3
-		WHERE h.id IN (
-			SELECT DISTINCT ON (song_name, timestamp) id FROM history
-			WHERE user_id = $1 AND artist = ANY($2) AND artist <> $3
-			ORDER BY song_name, timestamp, id)
-		AND NOT EXISTS (
+		`WITH renamed AS (
+			SELECT id, song_name, timestamp, `+canonicalArtistSQL+` AS artist
+			FROM history
+			WHERE user_id = $1 AND `+hasArtistSQL+`
+		), firsts AS (
+			SELECT DISTINCT ON (song_name, timestamp, artist) * FROM renamed
+			ORDER BY song_name, timestamp, artist, id
+		)
+		UPDATE history h SET artist = f.artist FROM firsts f
+		WHERE h.id = f.id AND NOT EXISTS (
 			SELECT 1 FROM history o
-			WHERE o.user_id = h.user_id AND o.song_name = h.song_name AND o.artist = $3 AND o.timestamp = h.timestamp)`,
-		userId, oldNames, name)
+			WHERE o.user_id = $1 AND o.song_name = f.song_name AND o.artist = f.artist AND o.timestamp = f.timestamp)`,
+		userId, former, name)
 	if err != nil {
 		return 0, fmt.Errorf("renaming plays: %w", err)
 	}
-	err = tx.QueryRow(ctx,
-		"SELECT count(*) FROM history WHERE user_id = $1 AND artist = ANY($2) AND artist <> $3",
-		userId, oldNames, name).Scan(&skipped)
+	err = tx.QueryRow(ctx, "SELECT count(*) FROM history WHERE user_id = $1 AND "+hasArtistSQL,
+		userId, former).Scan(&skipped)
 	return skipped, err
+}
+
+// SQL versions of CanonicalArtist for a history row, with the former names in $2 and the
+// current name in $3. They must split, trim and join exactly as it does, or plays saved before
+// and after a rename would stop matching as duplicates.
+const (
+	artistPartsSQL     = `unnest(string_to_array(artist, ',')) WITH ORDINALITY u(part, i)`
+	hasArtistSQL       = `EXISTS (SELECT 1 FROM ` + artistPartsSQL + ` WHERE btrim(part, E' \t\n\r') = ANY($2))`
+	canonicalArtistSQL = `array_to_string(ARRAY(
+		SELECT n FROM (
+			SELECT CASE WHEN btrim(part, E' \t\n\r') = ANY($2) THEN $3 ELSE btrim(part, E' \t\n\r') END AS n, i
+			FROM ` + artistPartsSQL + `
+		) parts
+		WHERE n <> '' GROUP BY n ORDER BY min(i)), ', ')`
+)
+
+// The user's former artist names (renamed or merged away), each mapped to its artist's current name
+func GetArtistAliases(userId int) (map[string]string, error) {
+	rows, err := Pool.Query(context.Background(),
+		`SELECT al.name, a.name FROM artist_aliases al JOIN artists a ON a.id = al.artist_id
+		WHERE al.user_id = $1`,
+		userId)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	aliases := map[string]string{}
+	for rows.Next() {
+		var alias, name string
+		if err := rows.Scan(&alias, &name); err != nil {
+			return nil, err
+		}
+		aliases[alias] = name
+	}
+	return aliases, rows.Err()
+}
+
+// Rewrites a scrobbled artist string so former names read as their artist's current name,
+// splitting several artists on commas like scrobbling does. Text without a former name is
+// returned as is; text with one is rejoined with ", " and listed artists only once, the same way
+// renaming an artist rewrites plays already saved, so duplicate plays still match.
+func CanonicalArtist(aliases map[string]string, artist string) string {
+	parts := strings.Split(artist, ",")
+	changed := false
+	for i, part := range parts {
+		parts[i] = strings.Trim(part, " \t\n\r")
+		if name, ok := aliases[parts[i]]; ok {
+			parts[i] = name
+			changed = true
+		}
+	}
+	if !changed {
+		return artist
+	}
+	var names []string
+	for _, n := range parts {
+		if n != "" && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // A page of a user's full history, newest first, with each play's artwork

@@ -77,9 +77,17 @@ func TestMergeArtists(t *testing.T) {
 		t.Fatal(err)
 	}
 	var artistId int
-	db.Pool.QueryRow(ctx, "SELECT artist_id FROM history WHERE user_id = $1 AND timestamp = $2", user, at(5)).Scan(&artistId)
-	if artistId != to.Id {
-		t.Errorf("new scrobble under the old name went to artist %d, want %d", artistId, to.Id)
+	var artistText string
+	db.Pool.QueryRow(ctx, "SELECT artist_id, artist FROM history WHERE user_id = $1 AND timestamp = $2",
+		user, at(5)).Scan(&artistId, &artistText)
+	if artistId != to.Id || artistText != "Beyoncé" {
+		t.Errorf("new scrobble under the old name went to artist %d as %q, want %d as %q",
+			artistId, artistText, to.Id, "Beyoncé")
+	}
+	// a client re-sending a play from before the merge doesn't add it again
+	err = SaveScrobble(Scrobble{UserId: user, SongName: "Crazy", Artist: "Beyonce, Jay-Z", Timestamp: at(2), Platform: "test"})
+	if err == nil || err.Error() != "duplicate scrobble" {
+		t.Errorf("re-sending a play under the old name: got %v, want a duplicate", err)
 	}
 	if a, err := db.GetArtistByName(user, "Beyonce"); err != nil || a.Id != to.Id {
 		t.Errorf("looking up the old name found artist %d (%v), want %d", a.Id, err, to.Id)

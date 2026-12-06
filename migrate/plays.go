@@ -31,6 +31,15 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 		return 0, nil
 	}
 
+	// imports cover one user, and former artist names are stored as the current one
+	aliases, err := db.GetArtistAliases(plays[0].UserId)
+	if err != nil {
+		return 0, err
+	}
+	for i := range plays {
+		plays[i].Artist = db.CanonicalArtist(aliases, plays[i].Artist)
+	}
+
 	artistIdMap, err := resolvePlayArtistIds(plays)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error resolving artist IDs: %v\n", err)

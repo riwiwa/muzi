@@ -113,6 +113,12 @@ func GetUserBySessionKey(sessionKey string) (int, string, error) {
 }
 
 func SaveScrobble(scrobble Scrobble) error {
+	aliases, err := db.GetArtistAliases(scrobble.UserId)
+	if err != nil {
+		return err
+	}
+	scrobble.Artist = db.CanonicalArtist(aliases, scrobble.Artist)
+
 	exists, err := checkDuplicate(
 		scrobble.UserId,
 		scrobble.Artist,
@@ -486,13 +492,17 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
+	aliases, err := db.GetArtistAliases(userId)
+	if err != nil {
+		return 0, 0, err
+	}
 
 	for _, p := range plays {
 		if edit.SongName != nil {
 			p.song = *edit.SongName
 		}
 		if edit.Artist != nil {
-			p.artist = *edit.Artist
+			p.artist = db.CanonicalArtist(aliases, *edit.Artist)
 		}
 		if edit.Album != nil {
 			p.album = *edit.Album

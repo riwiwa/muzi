@@ -73,6 +73,19 @@ func ImportSpotify(tracks []SpotifyTrack,
 	// Send initial progress update
 	sendProgressUpdate(progressChan, 0, 0, totalBatches, totalImported, "running")
 
+	// former artist names are stored as the current one, so they match plays already saved
+	aliases, err := db.GetArtistAliases(userId)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error loading artist aliases: %v\n", err)
+		if progressChan != nil {
+			progressChan <- ProgressUpdate{Status: "error", Error: err.Error()}
+		}
+		return
+	}
+	for i := range tracks {
+		tracks[i].Artist = db.CanonicalArtist(aliases, tracks[i].Artist)
+	}
+
 	for batchStart < totalTracks {
 		// Cap batchEnd at total track count on final batch to prevent OOB error
 		batchEnd := min(batchStart+batchSize, totalTracks)

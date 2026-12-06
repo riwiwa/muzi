@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -57,5 +58,70 @@ func TestInsertPlays(t *testing.T) {
 	}
 	if got := countPlays(t, user); got != 3 {
 		t.Errorf("user has %d plays, want 3", got)
+	}
+}
+
+// After artists are merged, re-importing plays that use a merged-away name finds them as
+// duplicates instead of adding them again
+func TestReimportAfterMerge(t *testing.T) {
+	dbtest.Setup(t)
+	user, _ := dbtest.CreateUser(t)
+	at := time.Date(2024, 5, 1, 12, 0, 0, 0, time.UTC)
+	plays := []Play{
+		{UserId: user, Timestamp: at, SongName: "Halo", Artist: "Beyonce"},
+		{UserId: user, Timestamp: at.Add(time.Hour), SongName: "Crazy", Artist: "Beyonce, Jay-Z"},
+		{UserId: user, Timestamp: at.Add(2 * time.Hour), SongName: "Drunk", Artist: "Jay-Z,Beyonce"},
+		{UserId: user, Timestamp: at.Add(3 * time.Hour), SongName: "Halo", Artist: "Beyoncé"},
+	}
+	if n, err := insertPlays(plays, "lastfm", 0); err != nil || n != 4 {
+		t.Fatalf("first import: %d, %v; want 4", n, err)
+	}
+	tracks := []SpotifyTrack{
+		{Timestamp: at.Add(4 * time.Hour), Played: 60000, Name: "Halo", Artist: "Beyonce"},
+		{Timestamp: at.Add(5 * time.Hour), Played: 60000, Name: "Crazy", Artist: "Beyonce, Jay-Z"},
+	}
+	ImportSpotify(slices.Clone(tracks), user, nil)
+	if n := countPlays(t, user); n != 6 {
+		t.Fatalf("%d plays after the Spotify import, want 6", n)
+	}
+
+	from, _ := db.GetArtistByName(user, "Beyonce")
+	to, _ := db.GetArtistByName(user, "Beyoncé")
+	if _, err := db.MergeArtists(user, from.Id, to.Id, "Beyoncé"); err != nil {
+		t.Fatal(err)
+	}
+
+	// plays saved before the merge read the same as plays saved after it
+	aliases, err := db.GetArtistAliases(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range plays {
+		var got string
+		db.Pool.QueryRow(context.Background(),
+			"SELECT artist FROM history WHERE user_id = $1 AND timestamp = $2", user, p.Timestamp).Scan(&got)
+		if want := db.CanonicalArtist(aliases, p.Artist); got != want {
+			t.Errorf("play by %q was renamed to %q, but new plays would be saved as %q", p.Artist, got, want)
+		}
+	}
+
+	if n, err := insertPlays(slices.Clone(plays), "lastfm", 0); err != nil || n != 0 {
+		t.Errorf("re-importing after the merge added %d plays (%v), want 0", n, err)
+	}
+	ImportSpotify(slices.Clone(tracks), user, nil)
+	if n := countPlays(t, user); n != 6 {
+		t.Errorf("%d plays after re-importing, want 6", n)
+	}
+
+	// a new play under the old name is saved under the current one
+	newPlay := []Play{{UserId: user, Timestamp: at.Add(24 * time.Hour), SongName: "Halo", Artist: "Beyonce, Jay-Z"}}
+	if n, err := insertPlays(newPlay, "lastfm", 0); err != nil || n != 1 {
+		t.Fatalf("new play: %d, %v; want 1", n, err)
+	}
+	var artist string
+	db.Pool.QueryRow(context.Background(),
+		"SELECT artist FROM history WHERE user_id = $1 AND timestamp = $2", user, newPlay[0].Timestamp).Scan(&artist)
+	if artist != "Beyoncé, Jay-Z" {
+		t.Errorf("new play was saved as %q, want %q", artist, "Beyoncé, Jay-Z")
 	}
 }

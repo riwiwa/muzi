@@ -98,6 +98,14 @@ func scrobbleSubmitHandler() http.HandlerFunc {
 }
 
 func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (int, error) {
+	aliases, err := db.GetArtistAliases(userId)
+	if err != nil {
+		return 0, err
+	}
+	for i := range tracks {
+		tracks[i].Artist = db.CanonicalArtist(aliases, tracks[i].Artist)
+	}
+
 	artistIdMap := make(map[string][]int)
 
 	for _, track := range tracks {
