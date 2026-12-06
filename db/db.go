@@ -145,8 +145,6 @@ func CreateUsersTable() error {
 		);
 		ALTER TABLE users ADD COLUMN IF NOT EXISTS settings JSONB
 			DEFAULT '{"artist_delimiters": ["•"], "split_ignore": []}'::jsonb;
-		ALTER TABLE users ALTER COLUMN settings
-			SET DEFAULT '{"artist_delimiters": ["•"], "split_ignore": []}'::jsonb;
 		CREATE INDEX IF NOT EXISTS idx_users_api_key ON users(api_key);`)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating users table: %v\n", err)
@@ -267,7 +265,8 @@ func CreateSongsTable() error {
 }
 
 // Names an artist was renamed or merged from, so scrobbles still using an old name land on it,
-// and names of artists split into several (artist_splits.artists lists them, as scrobbles do)
+// names of artists split into several (artist_splits.artists lists them, as scrobbles do), and
+// titles albums were renamed or merged from, by the album's artist
 func CreateArtistAliasesTable() error {
 	_, err := Pool.Exec(context.Background(),
 		`CREATE TABLE IF NOT EXISTS artist_aliases (
@@ -282,7 +281,15 @@ func CreateArtistAliasesTable() error {
 			name TEXT NOT NULL,
 			artists TEXT NOT NULL,
 			PRIMARY KEY (user_id, name)
-		);`)
+		);
+		CREATE TABLE IF NOT EXISTS album_aliases (
+			user_id INTEGER NOT NULL REFERENCES users(pk) ON DELETE CASCADE,
+			artist_id INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+			PRIMARY KEY (user_id, artist_id, name)
+		);
+		CREATE INDEX IF NOT EXISTS idx_album_aliases_album ON album_aliases(album_id);`)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating artist_aliases table: %v\n", err)
 		return err

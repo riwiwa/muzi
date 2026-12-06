@@ -216,6 +216,9 @@
             encodeURIComponent(r.artist) + '/' + encodeURIComponent(r.title);
         } else if (entity === 'artist' && r.name && r.username) {
           window.location.href = '/profile/' + r.username + '/artist/' + encodeURIComponent(r.name);
+        } else if (entity === 'album' && r.artist && r.title && r.username) {
+          window.location.href = '/profile/' + r.username + '/album/' +
+            encodeURIComponent(r.artist) + '/' + encodeURIComponent(r.title);
         } else {
           window.location.reload();
         }
@@ -235,9 +238,12 @@
           } else if (c.conflict) {
             choices = ['this', 'other'];
             $('#mergeText').textContent = '\u201c' + c.conflict.name + '\u201d already exists with ' +
-              plays(c.conflict.plays) + ' (this one has ' + plays(c.plays) + '). Merge them? Their plays, ' +
-              'albums and songs are combined under the artist you keep, which also keeps its own image, ' +
-              'bio and IDs, filling in any it lacks from the other.' + dupes;
+              plays(c.conflict.plays) + ' (this one has ' + plays(c.plays) + '). Merge them? ' +
+              (entity === 'album'
+                ? 'Their songs and plays are combined under the album you keep, which also keeps its own ' +
+                  'cover and IDs, filling in any it lacks from the other.'
+                : 'Their plays, albums and songs are combined under the artist you keep, which also keeps ' +
+                  'its own image, bio and IDs, filling in any it lacks from the other.') + dupes;
           } else {
             $('#mergeText').textContent = 'Renaming makes some plays match ones already saved under the new name.' + dupes;
           }

@@ -102,6 +102,10 @@ func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (i
 	if err != nil {
 		return 0, err
 	}
+	albums, err := db.LoadAlbumNames(userId)
+	if err != nil {
+		return 0, err
+	}
 	for i := range tracks {
 		tracks[i].Artist = names.Canonical(tracks[i].Artist)
 	}
@@ -143,6 +147,7 @@ func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (i
 			artistId = artistIds[0]
 		}
 
+		track.AlbumName = albums.Canonical(artistId, track.AlbumName)
 		var albumId int
 		if track.AlbumName != "" && artistId > 0 {
 			albumId, _, _ = db.GetOrCreateAlbum(userId, track.AlbumName, artistId)

@@ -31,6 +31,13 @@ var migrations = []migration{
 	{2, "rejoin artist names with commas that Spotify imports split apart", repairSplitArtists},
 	{3, "split artists on • by default", addDefaultArtistDelimiters},
 	{4, "credit artists featured in song titles", creditFeaturedArtists},
+	// once rather than on every start, where it would lock the users table each time
+	{5, "split new users' artists on • by default", func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx,
+			`ALTER TABLE users ALTER COLUMN settings
+				SET DEFAULT '{"artist_delimiters": ["•"], "split_ignore": []}'::jsonb`)
+		return err
+	}},
 }
 
 // Applies any migrations that haven't run yet, in version order

@@ -205,6 +205,14 @@ func GetOrCreateAlbum(userId int, title string, artistId int) (int, bool, error)
 		return id, false, nil
 	}
 
+	// a title the user renamed or merged away belongs to the album it became
+	err = Pool.QueryRow(context.Background(),
+		"SELECT album_id FROM album_aliases WHERE user_id = $1 AND artist_id = $2 AND name = $3",
+		userId, artistId, title).Scan(&id)
+	if err == nil {
+		return id, false, nil
+	}
+
 	err = Pool.QueryRow(context.Background(),
 		`INSERT INTO albums (user_id, title, artist_id) VALUES ($1, $2, $3) 
 		ON CONFLICT (user_id, title, artist_id) DO UPDATE SET title = EXCLUDED.title
@@ -238,13 +246,18 @@ func GetAlbumByName(userId int, title string, artistId int) (Album, error) {
 
 	var query string
 	var args []interface{}
+	// falling back to the album a former title was renamed or merged into, so old links work
 	if artistId > 0 {
-		query = `SELECT id, user_id, title, artist_id, cover_url, spotify_id, musicbrainz_id 
-			FROM albums WHERE user_id = $1 AND title = $2 AND artist_id = $3`
+		query = `SELECT id, user_id, title, artist_id, cover_url, spotify_id, musicbrainz_id
+			FROM albums WHERE user_id = $1 AND artist_id = $3 AND (title = $2 OR id = (
+				SELECT album_id FROM album_aliases WHERE user_id = $1 AND artist_id = $3 AND name = $2))
+			ORDER BY title = $2 DESC LIMIT 1`
 		args = []interface{}{userId, title, artistId}
 	} else {
-		query = `SELECT id, user_id, title, artist_id, cover_url, spotify_id, musicbrainz_id 
-			FROM albums WHERE user_id = $1 AND title = $2`
+		query = `SELECT id, user_id, title, artist_id, cover_url, spotify_id, musicbrainz_id
+			FROM albums WHERE user_id = $1 AND (title = $2 OR id IN (
+				SELECT album_id FROM album_aliases WHERE user_id = $1 AND name = $2))
+			ORDER BY title = $2 DESC LIMIT 1`
 		args = []interface{}{userId, title}
 	}
 
@@ -729,14 +742,24 @@ func GetTopArtists(userId int, limit int, startDate, endDate *time.Time) ([]TopA
 }
 
 func GetTopAlbums(userId int, limit int, startDate, endDate *time.Time) ([]TopAlbum, error) {
+	// by the album a play's song is on, so plays count for it however their album or artists
+	// were written; plays without a song count by their album text and first artist
 	rows, err := Pool.Query(context.Background(),
-		`SELECT h.album_name, h.artist, COALESCE(a.id, 0), COALESCE(a.cover_url, ''), COUNT(*) AS listen_count
-		FROM history h
-		LEFT JOIN albums a ON a.user_id = h.user_id AND a.title = h.album_name AND a.artist_id = h.artist_id
-		WHERE h.user_id = $1 AND h.album_name IS NOT NULL AND h.album_name != ''
-			AND ($2::timestamptz IS NULL OR h.timestamp >= $2)
-			AND ($3::timestamptz IS NULL OR h.timestamp <= $3)
-		GROUP BY h.album_name, h.artist, a.id, a.cover_url
+		`WITH plays AS (
+			SELECT s.album_id, h.album_name, h.artist_id, h.artist, COUNT(*) AS n
+			FROM history h LEFT JOIN songs s ON s.id = h.song_id
+			WHERE h.user_id = $1 AND h.album_name IS NOT NULL AND h.album_name != ''
+				AND ($2::timestamptz IS NULL OR h.timestamp >= $2)
+				AND ($3::timestamptz IS NULL OR h.timestamp <= $3)
+			GROUP BY s.album_id, h.album_name, h.artist_id, h.artist
+		)
+		SELECT COALESCE(al.title, p.album_name), COALESCE(ar.name, p.artist), COALESCE(al.id, 0),
+			COALESCE(al.cover_url, ''), SUM(p.n)::int AS listen_count
+		FROM plays p
+		LEFT JOIN albums al ON al.id = p.album_id
+		LEFT JOIN artists ar ON ar.id = COALESCE(al.artist_id, p.artist_id)
+		GROUP BY COALESCE(al.id::text, p.album_name || '|' || COALESCE(p.artist_id::text, p.artist)),
+			1, 2, 3, 4
 		ORDER BY listen_count DESC
 		LIMIT $4`,
 		userId, startDate, endDate, limit)
@@ -902,6 +925,13 @@ func mergeArtistsTx(ctx context.Context, tx pgx.Tx, userId, fromArtistId, toArti
 				musicbrainz_id = COALESCE(NULLIF(t.musicbrainz_id, ''), f.musicbrainz_id)
 			FROM albums f
 			WHERE f.user_id = $1 AND f.artist_id = $2 AND t.user_id = $1 AND t.artist_id = $3 AND t.title = f.title`, all},
+		{"moving aliases of duplicate albums", `UPDATE album_aliases aa SET album_id = t.id
+			FROM albums f JOIN albums t ON t.user_id = f.user_id AND t.title = f.title AND t.artist_id = $3
+			WHERE aa.album_id = f.id AND f.user_id = $1 AND f.artist_id = $2`, all},
+		// album aliases are by artist; the kept artist's own ones win
+		{"dropping clashing album aliases", `DELETE FROM album_aliases a WHERE a.user_id = $1 AND a.artist_id = $2
+			AND EXISTS (SELECT 1 FROM album_aliases b WHERE b.user_id = $1 AND b.artist_id = $3 AND b.name = a.name)`, all},
+		{"moving album aliases", `UPDATE album_aliases SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
 		{"deleting duplicate albums", `DELETE FROM albums f USING albums t
 			WHERE f.user_id = $1 AND f.artist_id = $2 AND t.user_id = $1 AND t.artist_id = $3 AND t.title = f.title`, all},
 		{"moving albums", `UPDATE albums SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},

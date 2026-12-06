@@ -36,6 +36,10 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	if err != nil {
 		return 0, err
 	}
+	albums, err := db.LoadAlbumNames(plays[0].UserId)
+	if err != nil {
+		return 0, err
+	}
 	for i := range plays {
 		plays[i].Artist = names.Canonical(plays[i].Artist)
 	}
@@ -58,6 +62,7 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 		var primaryArtistId any
 		if len(artistIds) > 0 {
 			primaryArtistId = artistIds[0]
+			p.Album = albums.Canonical(artistIds[0], p.Album)
 		}
 		rows = append(rows, []any{
 			p.UserId, p.Timestamp, p.SongName, p.Artist,

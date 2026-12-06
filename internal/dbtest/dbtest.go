@@ -48,23 +48,32 @@ func Setup(t *testing.T) {
 	}
 }
 
-// Test packages run as separate processes at the same time, and PostgreSQL rejects concurrent
-// CREATE TABLE IF NOT EXISTS for the same table; this lock makes schema setup take turns
+// Test packages run as separate processes at the same time. Schema setup takes this lock
+// exclusively, and each process then holds it shared while its tests run, so setup never runs
+// while another package's tests are writing: PostgreSQL rejects concurrent creation of the same
+// table, and ALTER TABLE among other tests' transactions can deadlock.
 const schemaLockKey = 7243817
 
-// Runs fn while holding a database-wide advisory lock for schema setup
+// Runs fn holding the schema lock exclusively, then holds the lock shared until the process
+// exits, on a connection it never gives back to the pool
 func WithSchemaLock(pool *pgxpool.Pool, fn func() error) error {
 	ctx := context.Background()
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Release()
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", schemaLockKey); err != nil {
+		conn.Release()
 		return err
 	}
-	defer conn.Exec(ctx, "SELECT pg_advisory_unlock($1)", schemaLockKey)
-	return fn()
+	err = fn()
+	conn.Exec(ctx, "SELECT pg_advisory_unlock($1)", schemaLockKey)
+	if err != nil {
+		conn.Release()
+		return err
+	}
+	_, err = conn.Exec(ctx, "SELECT pg_advisory_lock_shared($1)", schemaLockKey)
+	return err
 }
 
 // Creates a user with a unique name, so tests (and test packages running in parallel) don't

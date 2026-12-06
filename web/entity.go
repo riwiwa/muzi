@@ -611,6 +611,51 @@ func albumPageHandler() http.HandlerFunc {
 	}
 }
 
+// Renames an album from an edit. When the artist already has an album with that title, it answers
+// 409 with it instead, unless merge says which of the two to keep ("this" or "other"). Returns
+// false if it has written a response.
+func renameAlbum(w http.ResponseWriter, album db.Album, title, merge string) bool {
+	if title == "" || title == album.Title {
+		return true
+	}
+	var err error
+	var other db.Album
+	if merge == "this" || merge == "other" {
+		other, err = db.GetAlbumByName(album.UserId, title, album.ArtistId)
+		if err == nil && other.Id == album.Id {
+			err = db.ErrAlbumNotFound
+		}
+	}
+	switch {
+	case err != nil:
+	case merge == "this":
+		err = db.MergeAlbums(album.UserId, other.Id, album.Id, title)
+	case merge == "other":
+		err = db.MergeAlbums(album.UserId, album.Id, other.Id, title)
+	default:
+		err = db.RenameAlbum(album.UserId, album.Id, title)
+	}
+	if errors.Is(err, db.ErrAlbumTitleTaken) {
+		if other, err = db.GetAlbumByName(album.UserId, title, album.ArtistId); err == nil {
+			plays, _ := db.GetAlbumStats(album.UserId, album.Id)
+			otherPlays, _ := db.GetAlbumStats(album.UserId, other.Id)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]any{
+				"conflict": map[string]any{"name": other.Title, "plays": otherPlays},
+				"plays":    plays,
+			})
+			return false
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error renaming album: %v\n", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	return true
+}
+
 func editAlbumHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		username := getLoggedInUsername(r)
@@ -635,14 +680,25 @@ func editAlbumHandler() http.HandlerFunc {
 			return
 		}
 
-		err = db.UpdateAlbum(albumId, title, coverUrl, spotifyId, musicbrainzId)
+		album, err := db.GetAlbumById(albumId)
+		if err != nil {
+			http.Error(w, "Album not found", http.StatusNotFound)
+			return
+		}
+		if title == "" {
+			title = album.Title
+		}
+		err = db.UpdateAlbum(albumId, album.Title, coverUrl, spotifyId, musicbrainzId)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error updating album: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if !renameAlbum(w, album, title, r.Form.Get("merge")) {
+			return
+		}
 
-		album, err := db.GetAlbumById(albumId)
+		album, err = db.GetAlbumByName(album.UserId, title, album.ArtistId)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error getting album after update: %v\n", err)
 			http.Redirect(w, r, "/profile/"+username, http.StatusSeeOther)
@@ -984,7 +1040,19 @@ func albumInlineEditHandler() http.HandlerFunc {
 			return
 		}
 
-		updateErr := db.UpdateAlbumField(albumId, field, req.Value)
+		var updateErr error
+		if field == "title" {
+			album, err := db.GetAlbumById(albumId)
+			if err != nil {
+				http.Error(w, "Album not found", http.StatusNotFound)
+				return
+			}
+			if !renameAlbum(w, album, req.Value, "") {
+				return
+			}
+		} else {
+			updateErr = db.UpdateAlbumField(albumId, field, req.Value)
+		}
 
 		if updateErr != nil {
 			fmt.Fprintf(os.Stderr, "Error updating album: %v\n", updateErr)
@@ -1025,7 +1093,11 @@ func albumBatchEditHandler() http.HandlerFunc {
 			return
 		}
 
-		album, _ := db.GetAlbumById(albumId)
+		album, err := db.GetAlbumById(albumId)
+		if err != nil {
+			http.Error(w, "Album not found", http.StatusNotFound)
+			return
+		}
 
 		title := album.Title
 		coverUrl := album.CoverUrl
@@ -1045,15 +1117,22 @@ func albumBatchEditHandler() http.HandlerFunc {
 			musicbrainzId = req.MusicbrainzId
 		}
 
-		updateErr := db.UpdateAlbum(albumId, title, coverUrl, spotifyId, musicbrainzId)
+		// other fields first, so a merge into another album can carry them over
+		updateErr := db.UpdateAlbum(albumId, album.Title, coverUrl, spotifyId, musicbrainzId)
 		if updateErr != nil {
 			fmt.Fprintf(os.Stderr, "Error updating album: %v\n", updateErr)
 			http.Error(w, updateErr.Error(), http.StatusInternalServerError)
 			return
 		}
+		if !renameAlbum(w, album, title, req.Merge) {
+			return
+		}
 
+		artist, _ := db.GetArtistById(album.ArtistId)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"success": "true"})
+		json.NewEncoder(w).Encode(map[string]string{
+			"success": "true", "username": username, "artist": artist.Name, "title": title,
+		})
 	}
 }
 

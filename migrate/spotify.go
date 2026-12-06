@@ -46,6 +46,7 @@ type trackSource struct {
 	idx          int                 // Current position in tracks slice
 	userId       int                 // User ID to associate with imported tracks
 	artistIdMap  map[string][]int    // Map of track key to artist IDs
+	albums       db.AlbumNames       // Former album titles, stored as the current one
 }
 
 // Represents a track already stored in the database, used for duplicate
@@ -78,6 +79,10 @@ func ImportSpotify(tracks []SpotifyTrack,
 	// each play names one artist, even if it contains a comma; former names are stored as the
 	// current one, so they match plays already saved
 	names, err := db.LoadArtistNames(userId)
+	var albums db.AlbumNames
+	if err == nil {
+		albums, err = db.LoadAlbumNames(userId)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading artist aliases: %v\n", err)
 		if progressChan != nil {
@@ -138,6 +143,7 @@ func ImportSpotify(tracks []SpotifyTrack,
 			idx:          0,
 			userId:       userId,
 			artistIdMap:  artistIdMap,
+			albums:       albums,
 		}
 
 		copyCount, err := db.Pool.CopyFrom(
@@ -383,7 +389,7 @@ func (s *trackSource) Values() ([]any, error) {
 		t.Timestamp,
 		t.Name,
 		t.Artist,
-		t.Album,
+		s.albums.Canonical(primaryArtistId, t.Album),
 		t.Played,
 		"spotify",
 		primaryArtistId,
