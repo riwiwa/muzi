@@ -39,4 +39,8 @@ func useTestDB(t *testing.T) {
 	if err := CreateAllTables(); err != nil {
 		t.Fatal(err)
 	}
+	// before any test writes, since migrations may change other tests' data
+	if err := RunMigrations(); err != nil {
+		t.Fatal(err)
+	}
 }

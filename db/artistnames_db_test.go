@@ -137,3 +137,120 @@ func TestRepairSplitArtists(t *testing.T) {
 		t.Errorf("artists left: %q, want %q", left, want)
 	}
 }
+
+func TestResplitArtists(t *testing.T) {
+	useTestDB(t)
+	ctx := context.Background()
+	var user int
+	err := Pool.QueryRow(ctx,
+		`INSERT INTO users (username, password, settings)
+		VALUES ('resplit_' || md5(random()::text), 'x', '{"artist_delimiters": []}') RETURNING pk`).Scan(&user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		Pool.Exec(ctx, "DELETE FROM history WHERE user_id = $1; DELETE FROM users WHERE pk = $1", user)
+	})
+
+	at := time.Date(2024, 8, 1, 12, 0, 0, 0, time.UTC)
+	n := 0
+	play := func(platform, song, text string) {
+		t.Helper()
+		names, err := LoadArtistNames(user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []int
+		for _, a := range names.Split(text) {
+			id, _, err := GetOrCreateArtist(user, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		n++
+		_, err = Pool.Exec(ctx,
+			`INSERT INTO history (user_id, timestamp, song_name, artist, album_name, platform, artist_id, artist_ids)
+			VALUES ($1, $2, $3, $4, 'Record', $5, $6, $7)`,
+			user, at.Add(time.Duration(n)*time.Minute), song, text, platform, ids[0], ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	play("lastfm", "Obedient", "Bladee • Ecco2k")
+	play("lastfm", "Obedient", "Bladee • Ecco2k")
+	play("lastfm", "Be Nice 2 Me", "Bladee")
+	play("spotify", "Song", "A • B") // Spotify credits one artist named this
+	if err := BackfillEntities(); err != nil {
+		t.Fatal(err)
+	}
+	credits := func(song string) []string {
+		var names []string
+		Pool.QueryRow(ctx,
+			`SELECT ARRAY(SELECT a.name FROM unnest(h.artist_ids) WITH ORDINALITY u(id, i)
+				JOIN artists a ON a.id = u.id ORDER BY i)
+			FROM history h WHERE h.user_id = $1 AND h.song_name = $2 LIMIT 1`, user, song).Scan(&names)
+		return names
+	}
+	artistExists := func(name string) bool {
+		var exists bool
+		Pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM artists WHERE user_id = $1 AND name = $2)", user, name).Scan(&exists)
+		return exists
+	}
+	if got := credits("Obedient"); !slices.Equal(got, []string{"Bladee • Ecco2k"}) {
+		t.Fatalf("before: credited %q", got)
+	}
+
+	if err := SetArtistDelimiters(user, []string{" • ", ",", ""}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := GetArtistDelimiters(user); !slices.Equal(got, []string{"•"}) {
+		t.Errorf("saved separators %q, want [•]", got)
+	}
+	changed, err := ResplitArtists(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := BackfillEntities(); err != nil {
+		t.Fatal(err)
+	}
+	if changed != 2 {
+		t.Errorf("%d plays changed, want 2", changed)
+	}
+	if got := credits("Obedient"); !slices.Equal(got, []string{"Bladee", "Ecco2k"}) {
+		t.Errorf("split play credited %q", got)
+	}
+	if got := credits("Song"); !slices.Equal(got, []string{"A • B"}) {
+		t.Errorf("Spotify's single artist credited %q", got)
+	}
+	var text, songArtist string
+	var songs int
+	Pool.QueryRow(ctx,
+		`SELECT h.artist, a.name FROM history h JOIN songs s ON s.id = h.song_id JOIN artists a ON a.id = s.artist_id
+		WHERE h.user_id = $1 AND h.song_name = 'Obedient' LIMIT 1`, user).Scan(&text, &songArtist)
+	Pool.QueryRow(ctx, "SELECT count(*) FROM songs WHERE user_id = $1 AND title = 'Obedient'", user).Scan(&songs)
+	if text != "Bladee • Ecco2k" || songArtist != "Bladee" || songs != 1 {
+		t.Errorf("play reads %q, its song is by %q, %d songs; want the text kept, Bladee, 1", text, songArtist, songs)
+	}
+	if artistExists("Bladee • Ecco2k") {
+		t.Error("the combined artist is still there")
+	}
+	if names, _ := LoadArtistNames(user); !slices.Equal(names.Split("Ecco2k • Bladee"), []string{"Ecco2k", "Bladee"}) {
+		t.Error("new plays aren't split by the separator")
+	}
+
+	// without the separator, plays go back to one combined artist
+	if err := SetArtistDelimiters(user, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResplitArtists(user); err != nil {
+		t.Fatal(err)
+	}
+	if got := credits("Obedient"); !slices.Equal(got, []string{"Bladee • Ecco2k"}) {
+		t.Errorf("after removing the separator, credited %q", got)
+	}
+	// Bladee keeps their own play; Ecco2k had only the combined ones
+	if artistExists("Ecco2k") || !artistExists("Bladee") {
+		t.Errorf("Ecco2k exists: %v, Bladee exists: %v; want false, true", artistExists("Ecco2k"), artistExists("Bladee"))
+	}
+}

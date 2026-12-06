@@ -173,6 +173,18 @@
       </div>
 
       <div class="card">
+        <h2>Artist separators</h2>
+        <p>A scrobble naming several artists is split at commas and at these, so each artist gets the play. A separator only splits where it has a space on each side, so names like AC/DC stay whole.</p>
+        {{if .SeparatorsError}}<div class="login-error" style="margin-bottom: 14px">{{.SeparatorsError}}</div>{{end}}
+        <form method="POST" action="/settings/update-artist-separators">
+          <textarea name="delimiters" rows="3" placeholder="•" aria-label="Artist separators, one per line" spellcheck="false">{{.ArtistDelimiters}}</textarea>
+          <div><button type="submit">Save separators</button></div>
+          <p class="note" style="margin: 0">One per line, like • or feat. Saving credits the plays you already have again.</p>
+          {{if .SeparatorsOK}}<p class="ok" style="margin: 0">{{.SeparatorsOK}}</p>{{end}}
+        </form>
+      </div>
+
+      <div class="card">
         <h2>Endpoints</h2>
         <p>Point your scrobbler at one of these paths on this server.</p>
         <dl class="kv">

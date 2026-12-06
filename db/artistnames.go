@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -18,21 +19,70 @@ type querier interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// What a user's artist names need to read scrobbled artist text: the former names of renamed or
-// merged artists, and names that contain a comma, which mustn't be split into several artists
+// What a user's artist names need to read scrobbled artist text: where to split a list of
+// artists, names that contain a separator but are one artist, and the former names of renamed or
+// merged artists
 type ArtistNames struct {
+	separator *regexp.Regexp    // commas, and the user's delimiters with whitespace around them
 	aliases   map[string]string // former name -> the artist's current name
-	protected map[string]string // comma name with its parts joined by ", " -> the name as stored
+	protected map[string]string // whole name, separators normalized (see pieces) -> the name as stored
 }
+
+// Separators the user hasn't set any: older installs had none
+var DefaultArtistDelimiters = []string{"•"}
 
 func LoadArtistNames(userId int) (ArtistNames, error) {
 	return loadArtistNames(context.Background(), Pool, userId)
 }
 
-// Comma names come from the user's artists (single-artist sources like Spotify create them whole),
-// former names, and the split_ignore setting
+// A user's delimiters, from settings.artist_delimiters
+func GetArtistDelimiters(userId int) ([]string, error) {
+	return artistDelimiters(context.Background(), Pool, userId)
+}
+
+func artistDelimiters(ctx context.Context, q querier, userId int) ([]string, error) {
+	var delimiters []string
+	err := q.QueryRow(ctx,
+		`SELECT COALESCE(ARRAY(SELECT jsonb_array_elements_text(settings->'artist_delimiters')), '{}')
+		FROM users WHERE pk = $1`,
+		userId).Scan(&delimiters)
+	return delimiters, err
+}
+
+// Saves a user's delimiters, ignoring empty ones and commas, which always separate
+func SetArtistDelimiters(userId int, delimiters []string) error {
+	clean := []string{}
+	for _, d := range delimiters {
+		d = strings.TrimSpace(d)
+		if d != "" && d != "," && !slices.Contains(clean, d) {
+			clean = append(clean, d)
+		}
+	}
+	_, err := Pool.Exec(context.Background(),
+		`UPDATE users SET settings = jsonb_set(COALESCE(settings, '{}'), '{artist_delimiters}', to_jsonb($1::text[]))
+		WHERE pk = $2`,
+		clean, userId)
+	return err
+}
+
+func separatorFor(delimiters []string) *regexp.Regexp {
+	alts := []string{`\s*,\s*`}
+	for _, d := range delimiters {
+		alts = append(alts, `\s+`+regexp.QuoteMeta(d)+`\s+`)
+	}
+	return regexp.MustCompile(strings.Join(alts, "|"))
+}
+
+// Names with a separator are kept whole when Spotify, which credits artists one by one, credited
+// them alone, when they are former names, or when they are in the split_ignore setting
 func loadArtistNames(ctx context.Context, q querier, userId int) (ArtistNames, error) {
 	n := ArtistNames{aliases: map[string]string{}, protected: map[string]string{}}
+	delimiters, err := artistDelimiters(ctx, q, userId)
+	if err != nil {
+		return n, err
+	}
+	n.separator = separatorFor(delimiters)
+
 	rows, err := q.Query(ctx,
 		`SELECT al.name, a.name FROM artist_aliases al JOIN artists a ON a.id = al.artist_id
 		WHERE al.user_id = $1`,
@@ -53,12 +103,17 @@ func loadArtistNames(ctx context.Context, q querier, userId int) (ArtistNames, e
 		return n, err
 	}
 
+	patterns := []string{"%,%"}
+	for _, d := range delimiters {
+		patterns = append(patterns, "%"+escapeLike(d)+"%")
+	}
 	rows, err = q.Query(ctx,
-		`SELECT name FROM artists WHERE user_id = $1 AND name LIKE '%,%'
-		UNION SELECT name FROM artist_aliases WHERE user_id = $1 AND name LIKE '%,%'
+		`SELECT name FROM artists a WHERE user_id = $1 AND name LIKE ANY($2)
+			AND EXISTS (SELECT 1 FROM history h WHERE h.artist_id = a.id AND h.platform = 'spotify')
+		UNION SELECT name FROM artist_aliases WHERE user_id = $1 AND name LIKE ANY($2)
 		UNION SELECT jsonb_array_elements_text(COALESCE(settings->'split_ignore', '[]'))
 			FROM users WHERE pk = $1`,
-		userId)
+		userId, patterns)
 	if err != nil {
 		return n, err
 	}
@@ -67,9 +122,40 @@ func loadArtistNames(ctx context.Context, q querier, userId int) (ArtistNames, e
 		return n, err
 	}
 	for _, name := range names {
-		n.protected[joinParts(splitParts(name))] = name
+		if parts, seps := n.pieces(name); len(parts) > 1 {
+			n.protected[span(parts, seps, 0, len(parts))] = name
+		}
 	}
 	return n, nil
+}
+
+// Splits text at separators into trimmed pieces, with the separator after each piece but the last
+// normalized to ", " or " • " so the same names read the same however they were spaced
+func (n ArtistNames) pieces(text string) (parts, seps []string) {
+	last := 0
+	for _, m := range n.separator.FindAllStringIndex(text, -1) {
+		parts = append(parts, strings.TrimSpace(text[last:m[0]]))
+		sep := strings.TrimSpace(text[m[0]:m[1]])
+		if sep == "," {
+			seps = append(seps, ", ")
+		} else {
+			seps = append(seps, " "+sep+" ")
+		}
+		last = m[1]
+	}
+	return append(parts, strings.TrimSpace(text[last:])), seps
+}
+
+// Pieces i up to j with the separators between them
+func span(parts, seps []string, i, j int) string {
+	var b strings.Builder
+	for k := i; k < j; k++ {
+		if k > i {
+			b.WriteString(seps[k-1])
+		}
+		b.WriteString(parts[k])
+	}
+	return b.String()
 }
 
 // Comma-separated parts, trimmed
@@ -85,17 +171,17 @@ func joinParts(parts []string) string {
 	return strings.Join(parts, ", ")
 }
 
-// The artists in scrobbled artist text, which lists several separated by commas. A run of parts
-// that spells a known comma name ("Tyler, The Creator") is kept as that one artist.
+// The artists in scrobbled artist text, which lists several separated by commas or the user's
+// delimiters. A run of pieces spelling a name that is one artist ("Tyler, The Creator") is kept
+// as that artist.
 func (n ArtistNames) Split(text string) []string {
-	// TODO: also split on the user's settings.artist_delimiters, not only ","
-	parts := splitParts(text)
+	parts, seps := n.pieces(text)
 	var artists []string
 	for i := 0; i < len(parts); {
 		next := i + 1
 		artist := parts[i]
 		for j := len(parts); j > i+1; j-- {
-			if name, ok := n.protected[joinParts(parts[i:j])]; ok {
+			if name, ok := n.protected[span(parts, seps, i, j)]; ok {
 				artist, next = name, j
 				break
 			}
@@ -213,6 +299,11 @@ func repairUserSplitArtists(ctx context.Context, tx pgx.Tx, userId int, wholeNam
 	if err != nil {
 		return err
 	}
+	// their plays don't credit them yet, which is what usually marks them as one artist
+	for _, name := range wholeNames {
+		parts, seps := names.pieces(name)
+		names.protected[span(parts, seps, 0, len(parts))] = name
+	}
 
 	// re-credit plays whose text names a whole name
 	rows, err := tx.Query(ctx, "SELECT id, artist FROM history WHERE user_id = $1 AND artist LIKE ANY($2)",
@@ -299,10 +390,17 @@ func repairUserSplitArtists(ctx context.Context, tx pgx.Tx, userId int, wholeNam
 		return err
 	}
 
-	_, err = tx.Exec(ctx,
+	return relinkAndPrune(ctx, tx, userId, changed, leftover)
+}
+
+// After plays were re-credited: unlinks those whose song is filed under another artist than
+// their first, so BackfillEntities files them again, then deletes songs, albums and artists among
+// maybeUnused that nothing uses any more
+func relinkAndPrune(ctx context.Context, tx pgx.Tx, userId int, changedPlays, maybeUnused []int) error {
+	_, err := tx.Exec(ctx,
 		`UPDATE history h SET song_id = NULL FROM songs s
 		WHERE h.id = ANY($1) AND s.id = h.song_id AND s.artist_id IS DISTINCT FROM h.artist_id`,
-		changed)
+		changedPlays)
 	if err != nil {
 		return fmt.Errorf("unlinking songs: %w", err)
 	}
@@ -316,8 +414,122 @@ func repairUserSplitArtists(ctx context.Context, tx pgx.Tx, userId int, wholeNam
 			AND NOT EXISTS (SELECT 1 FROM songs s WHERE s.artist_id = a.id)
 			AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = a.id)`,
 	} {
-		if _, err := tx.Exec(ctx, step, userId, leftover); err != nil {
-			return fmt.Errorf("removing unused fragments: %w", err)
+		if _, err := tx.Exec(ctx, step, userId, maybeUnused); err != nil {
+			return fmt.Errorf("removing unused artists: %w", err)
+		}
+	}
+	return nil
+}
+
+// Credits each of a user's plays listing several artists (or credited to several) to the artists
+// its text names, as the user's separators split it now, then tidies up as relinkAndPrune does.
+// Run BackfillEntities afterwards to file unlinked plays under their songs again. Play text is
+// left as is, so plays imported again still match it. Returns how many plays changed.
+func ResplitArtists(userId int) (int, error) {
+	ctx := context.Background()
+	tx, err := Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	changed, err := resplitArtistsTx(ctx, tx, userId)
+	if err != nil {
+		return 0, err
+	}
+	return changed, tx.Commit(ctx)
+}
+
+func resplitArtistsTx(ctx context.Context, tx pgx.Tx, userId int) (int, error) {
+	names, err := loadArtistNames(ctx, tx, userId)
+	if err != nil {
+		return 0, err
+	}
+	delimiters, err := artistDelimiters(ctx, tx, userId)
+	if err != nil {
+		return 0, err
+	}
+	patterns := []string{"%,%"}
+	for _, d := range delimiters {
+		patterns = append(patterns, "%"+escapeLike(d)+"%")
+	}
+	// plays credited to several artists too, in case a separator that split them was removed
+	rows, err := tx.Query(ctx,
+		`SELECT id, artist, artist_ids FROM history
+		WHERE user_id = $1 AND (artist LIKE ANY($2) OR cardinality(artist_ids) > 1)`,
+		userId, patterns)
+	if err != nil {
+		return 0, err
+	}
+	type play struct {
+		id      int
+		text    string
+		credits []int
+	}
+	var plays []play
+	for rows.Next() {
+		var p play
+		if err := rows.Scan(&p.id, &p.text, &p.credits); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		plays = append(plays, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	ids := map[string]int{}
+	var changed, old []int
+	batch := &pgx.Batch{}
+	for _, p := range plays {
+		var credits []int
+		for _, name := range names.Split(p.text) {
+			id, ok := ids[name]
+			if !ok {
+				if id, _, err = getOrCreateArtist(ctx, tx, userId, name); err != nil {
+					return 0, err
+				}
+				ids[name] = id
+			}
+			if !slices.Contains(credits, id) {
+				credits = append(credits, id)
+			}
+		}
+		if len(credits) == 0 || slices.Equal(credits, p.credits) {
+			continue
+		}
+		batch.Queue("UPDATE history SET artist_id = $1, artist_ids = $2 WHERE id = $3", credits[0], credits, p.id)
+		changed = append(changed, p.id)
+		for _, id := range p.credits {
+			if !slices.Contains(credits, id) && !slices.Contains(old, id) {
+				old = append(old, id)
+			}
+		}
+	}
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return 0, fmt.Errorf("re-crediting plays: %w", err)
+	}
+	return len(changed), relinkAndPrune(ctx, tx, userId, changed, old)
+}
+
+// Gives users without separators the default ones and splits their plays by them
+func addDefaultArtistDelimiters(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx,
+		`UPDATE users SET settings = jsonb_set(COALESCE(settings, '{}'), '{artist_delimiters}', to_jsonb($1::text[]))
+		WHERE COALESCE(jsonb_array_length(settings->'artist_delimiters'), 0) = 0
+		RETURNING pk`,
+		DefaultArtistDelimiters)
+	if err != nil {
+		return err
+	}
+	users, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		return err
+	}
+	for _, userId := range users {
+		if _, err := resplitArtistsTx(ctx, tx, userId); err != nil {
+			return fmt.Errorf("user %d: %w", userId, err)
 		}
 	}
 	return nil

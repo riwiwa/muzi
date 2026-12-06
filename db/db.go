@@ -140,11 +140,13 @@ func CreateUsersTable() error {
 			spotify_refresh_token TEXT,
 			spotify_token_expires TIMESTAMPTZ,
 			last_spotify_check TIMESTAMPTZ,
-			settings JSONB DEFAULT '{"artist_delimiters": [], "split_ignore": []}'::jsonb,
+			settings JSONB DEFAULT '{"artist_delimiters": ["•"], "split_ignore": []}'::jsonb,
 			pk SERIAL PRIMARY KEY
 		);
 		ALTER TABLE users ADD COLUMN IF NOT EXISTS settings JSONB
-			DEFAULT '{"artist_delimiters": [], "split_ignore": []}'::jsonb;
+			DEFAULT '{"artist_delimiters": ["•"], "split_ignore": []}'::jsonb;
+		ALTER TABLE users ALTER COLUMN settings
+			SET DEFAULT '{"artist_delimiters": ["•"], "split_ignore": []}'::jsonb;
 		CREATE INDEX IF NOT EXISTS idx_users_api_key ON users(api_key);`)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating users table: %v\n", err)

@@ -152,11 +152,15 @@ func getLinkedArtist(userId int, artistName string) (db.Artist, error) {
 	if err == nil {
 		return artist, nil
 	}
-	primary := strings.TrimSpace(strings.Split(artistName, ",")[0])
-	if primary == artistName || primary == "" {
+	names, nameErr := db.LoadArtistNames(userId)
+	if nameErr != nil {
+		return db.Artist{}, nameErr
+	}
+	artists := names.Split(artistName)
+	if len(artists) == 0 || artists[0] == artistName {
 		return db.Artist{}, err
 	}
-	return db.GetArtistByName(userId, primary)
+	return db.GetArtistByName(userId, artists[0])
 }
 
 func songPageHandler() http.HandlerFunc {

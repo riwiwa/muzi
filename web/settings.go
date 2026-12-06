@@ -32,6 +32,9 @@ type settingsData struct {
 	TimezoneError      string
 	AccountError       string
 	AccountOK          string
+	ArtistDelimiters   string
+	SeparatorsError    string
+	SeparatorsOK       string
 }
 
 const bioMaxLength = 500
@@ -75,6 +78,8 @@ func settingsPageHandler() http.HandlerFunc {
 			TimezoneError:      r.URL.Query().Get("tz_error"),
 			AccountError:       r.URL.Query().Get("account_error"),
 			AccountOK:          r.URL.Query().Get("account_ok"),
+			SeparatorsError:    r.URL.Query().Get("sep_error"),
+			SeparatorsOK:       r.URL.Query().Get("sep_ok"),
 		}
 
 		err = db.Pool.QueryRow(r.Context(), "SELECT public_profile FROM users WHERE pk = $1", userId).
@@ -84,6 +89,8 @@ func settingsPageHandler() http.HandlerFunc {
 		}
 
 		d.Timezone, _ = db.GetUserTimezone(userId)
+		delimiters, _ := db.GetArtistDelimiters(userId)
+		d.ArtistDelimiters = strings.Join(delimiters, "\n")
 
 		if user.ApiKey != nil {
 			d.APIKey = *user.ApiKey
@@ -307,4 +314,59 @@ func updateTimezoneHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/settings?tab=profile", http.StatusSeeOther)
+}
+
+const (
+	maxArtistDelimiters      = 20
+	maxArtistDelimiterLength = 20
+)
+
+// Saves the separators that split a play's artists, one per line, and credits plays already
+// saved by them
+func updateArtistSeparatorsHandler(w http.ResponseWriter, r *http.Request) {
+	username := getLoggedInUsername(r)
+	if username == "" {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	userId, err := getUserIdByUsername(r.Context(), username)
+	if err != nil {
+		http.Error(w, "User not found", http.StatusInternalServerError)
+		return
+	}
+	back := func(key, msg string) {
+		http.Redirect(w, r, "/settings?tab=scrobble&"+key+"="+url.QueryEscape(msg), http.StatusSeeOther)
+	}
+
+	var delimiters []string
+	for _, line := range strings.Split(r.FormValue("delimiters"), "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		if utf8.RuneCountInString(line) > maxArtistDelimiterLength {
+			back("sep_error", fmt.Sprintf("Separators can be at most %d characters: %s", maxArtistDelimiterLength, line))
+			return
+		}
+		delimiters = append(delimiters, line)
+	}
+	if len(delimiters) > maxArtistDelimiters {
+		back("sep_error", fmt.Sprintf("At most %d separators", maxArtistDelimiters))
+		return
+	}
+
+	if err := db.SetArtistDelimiters(userId, delimiters); err != nil {
+		fmt.Fprintf(os.Stderr, "Error saving artist separators: %v\n", err)
+		back("sep_error", "Couldn't save the separators")
+		return
+	}
+	changed, err := db.ResplitArtists(userId)
+	if err == nil {
+		err = db.BackfillEntities()
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error re-crediting plays by artist separators: %v\n", err)
+		back("sep_error", "Saved, but crediting existing plays failed; saving again retries it")
+		return
+	}
+	back("sep_ok", fmt.Sprintf("Saved. %d existing plays credited anew.", changed))
 }
