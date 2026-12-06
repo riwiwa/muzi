@@ -227,7 +227,7 @@
         if (err.status === 409 && mergePrompt) {
           var c = JSON.parse(err.message);
           var dupes = c.duplicates ? ' ' + plays(c.duplicates) + (c.duplicates === 1 ? ' is' : ' are') +
-            ' the same listen saved under both names and will be removed, keeping one of each.' : '';
+            ' the same listen saved twice and will be removed, keeping one of each.' : '';
           var choices = ['rename'];
           if (c.split) {
             choices = ['split', 'whole'];
@@ -247,7 +247,7 @@
               }[entity] || 'Their plays, albums and songs are combined under the artist you keep, which also ' +
                 'keeps its own image, bio and IDs, filling in any it lacks from the other.') + dupes;
           } else {
-            $('#mergeText').textContent = 'Renaming makes some plays match ones already saved under the new name.' + dupes;
+            $('#mergeText').textContent = 'This makes some plays match ones already saved.' + dupes;
           }
           $$('[data-merge]', mergePrompt).forEach(function (btn) {
             btn.hidden = choices.indexOf(btn.dataset.merge) < 0;

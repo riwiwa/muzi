@@ -41,9 +41,11 @@
       <h2>Edit track</h2>
       <form id="editForm" data-entity="song" data-id="{{.Song.Id}}">
         <label>Title <input type="text" name="title" value="{{.Song.Title}}"></label>
+        <label>Artists <input type="text" name="artist" value="{{.EditArtists}}"></label>
+        <label>Album <input type="text" name="album" value="{{.EditAlbum}}"></label>
         <label>Spotify ID <input type="text" name="spotify_id" value="{{.Song.SpotifyId}}"></label>
         <label>MusicBrainz ID <input type="text" name="musicbrainz_id" value="{{.Song.MusicbrainzId}}"></label>
-        <p class="modal-hint">Click the artwork to upload your own image.</p>
+        <p class="modal-hint">Separate several artists with commas. Changing the artists or album also files new plays of this track that way. Click the artwork to upload your own image.</p>
         <div id="mergePrompt" hidden>
           <p class="modal-hint" id="mergeText" role="alert"></p>
           <div class="modal-buttons">

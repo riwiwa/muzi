@@ -1020,6 +1020,18 @@ func renameArtistTx(ctx context.Context, tx pgx.Tx, userId, artistId int, oldNam
 		return 0, fmt.Errorf("renaming the artist: %w", err)
 	}
 
+	// rules for plays of the old names now apply to the new one
+	_, err = tx.Exec(ctx,
+		`DELETE FROM play_rules p WHERE p.user_id = $1 AND p.artist = ANY($2) AND EXISTS (
+			SELECT 1 FROM play_rules q WHERE q.user_id = $1 AND q.artist = $3 AND q.album = p.album AND q.title = p.title)`,
+		userId, oldNames, name)
+	if err == nil {
+		_, err = tx.Exec(ctx, "UPDATE play_rules SET artist = $3 WHERE user_id = $1 AND artist = ANY($2)",
+			userId, oldNames, name)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("moving rules: %w", err)
+	}
 	for _, table := range []string{"artist_aliases", "artist_splits"} {
 		_, err = tx.Exec(ctx, "DELETE FROM "+table+" WHERE user_id = $1 AND name = $2", userId, name)
 		if err != nil {

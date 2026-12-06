@@ -114,29 +114,13 @@ func GetUserBySessionKey(sessionKey string) (int, string, error) {
 }
 
 func SaveScrobble(scrobble Scrobble) error {
-	names, err := db.LoadArtistNames(scrobble.UserId)
-	if err != nil {
-		return err
-	}
-	albums, err := db.LoadAlbumNames(scrobble.UserId)
-	if err != nil {
-		return err
-	}
-	songs, err := db.LoadSongNames(scrobble.UserId)
+	names, err := db.LoadNames(scrobble.UserId)
 	if err != nil {
 		return err
 	}
 	var artistNames []string
-	if scrobble.SingleArtist {
-		_, artists := names.Single(scrobble.Artist)
-		scrobble.SongName = songs.For(artists, scrobble.SongName)
-		artistNames = names.SingleCredits(scrobble.Artist, scrobble.SongName)
-		scrobble.Artist, _ = names.Single(scrobble.Artist)
-	} else {
-		scrobble.Artist = names.Canonical(scrobble.Artist)
-		scrobble.SongName = songs.For(names.Split(scrobble.Artist), scrobble.SongName)
-		artistNames = names.Credits(scrobble.Artist, scrobble.SongName)
-	}
+	scrobble.Artist, scrobble.SongName, scrobble.Album, artistNames = names.Play(
+		scrobble.Artist, scrobble.SongName, scrobble.Album, scrobble.SingleArtist)
 
 	exists, err := checkDuplicate(
 		scrobble.UserId,
@@ -162,7 +146,7 @@ func SaveScrobble(scrobble Scrobble) error {
 	}
 
 	var albumId int
-	scrobble.Album = albums.Canonical(primaryArtistId, scrobble.Album)
+	scrobble.Album = names.Albums.Canonical(primaryArtistId, scrobble.Album)
 	if scrobble.Album != "" {
 		albumId, _, err = db.GetOrCreateAlbum(scrobble.UserId, scrobble.Album, primaryArtistId)
 		if err != nil {
@@ -496,18 +480,12 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
 	}
-	names, err := db.LoadArtistNames(userId)
+	// the edit says what the plays are, so rules for plays from scrobblers don't apply
+	all, err := db.LoadNames(userId)
 	if err != nil {
 		return 0, 0, err
 	}
-	albums, err := db.LoadAlbumNames(userId)
-	if err != nil {
-		return 0, 0, err
-	}
-	songs, err := db.LoadSongNames(userId)
-	if err != nil {
-		return 0, 0, err
-	}
+	names, albums, songs := all.Artists, all.Albums, all.Songs
 
 	for _, p := range plays {
 		if edit.SongName != nil {

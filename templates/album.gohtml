@@ -38,9 +38,10 @@
       <h2>Edit album</h2>
       <form id="editForm" data-entity="album" data-id="{{.Album.Id}}">
         <label>Title <input type="text" name="title" value="{{.Album.Title}}"></label>
+        <label>Artists <input type="text" name="artist" value="{{.Artist.Name}}"></label>
         <label>Spotify ID <input type="text" name="spotify_id" value="{{.Album.SpotifyId}}"></label>
         <label>MusicBrainz ID <input type="text" name="musicbrainz_id" value="{{.Album.MusicbrainzId}}"></label>
-        <p class="modal-hint">Click the cover to upload your own image.</p>
+        <p class="modal-hint">Separate several artists with commas. Changing the artists also files new plays of this album that way. Click the cover to upload your own image.</p>
         <div id="mergePrompt" hidden>
           <p class="modal-hint" id="mergeText" role="alert"></p>
           <div class="modal-buttons">

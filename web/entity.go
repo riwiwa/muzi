@@ -52,6 +52,8 @@ type SongData struct {
 	Title            string
 	LoggedInUsername string
 	TemplateName     string
+	EditArtists      string // what the edit form's artist and album fields start with
+	EditAlbum        string
 }
 
 type AlbumData struct {
@@ -292,7 +294,10 @@ func songPageHandler() http.HandlerFunc {
 			}
 		}
 
+		editArtists, editAlbum, _ := db.SongCredits(userId, song.Id)
 		songData := SongData{
+			EditArtists:      editArtists,
+			EditAlbum:        editAlbum,
 			Username:         username,
 			Song:             song,
 			ImageUrl:         imageUrl,
@@ -509,6 +514,39 @@ func renameSong(w http.ResponseWriter, song db.Song, title, merge string) bool {
 		return false
 	}
 	return true
+}
+
+// Files a song or album under other artists (and a song on another album) from an edit, as
+// db.MoveSong or db.MoveAlbum does with move. When that would remove plays as duplicates, it
+// answers 409 with how many instead, unless merge is "rename". Returns the first artist it's now
+// filed under, and false if it has written a response.
+func moveFromEdit(w http.ResponseWriter, userId int, artists, merge string,
+	move func(dup db.DuplicatePlays) (int, error)) (string, bool) {
+	dup := db.AbortOnDuplicates
+	if merge == "rename" {
+		dup = db.RemoveDuplicates
+	}
+	removed, err := move(dup)
+	if errors.Is(err, db.ErrDuplicatePlays) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]any{"duplicates": removed})
+		return "", false
+	}
+	if errors.Is(err, db.ErrNoArtists) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return "", false
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error moving to other artists: %v\n", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return "", false
+	}
+	names, err := db.LoadArtistNames(userId)
+	if err != nil {
+		return "", true
+	}
+	return names.Split(names.Canonical(artists))[0], true
 }
 
 func editSongHandler() http.HandlerFunc {
@@ -799,6 +837,8 @@ type BatchEditRequest struct {
 	CoverUrl      string `json:"cover_url"`
 	Duration      int    `json:"duration"`
 	Merge         string `json:"merge"`
+	Artist        string `json:"artist"` // for songs and albums: who they're really by
+	Album         string `json:"album"`  // for songs: the album they're really on
 }
 
 func artistInlineEditHandler() http.HandlerFunc {
@@ -1071,11 +1111,31 @@ func songBatchEditHandler() http.HandlerFunc {
 		}
 
 		artist, _ := db.GetArtistById(song.ArtistId)
+		artistName := artist.Name
+		// a rename may have merged it into another song
+		if kept, err := db.GetSongByKey(song.UserId, title, song.ArtistId, song.AlbumId); err == nil {
+			songId = kept.Id
+		}
+		artists, album, _ := db.SongCredits(song.UserId, songId)
+		req.Artist, req.Album = strings.TrimSpace(req.Artist), strings.TrimSpace(req.Album)
+		if req.Artist != "" && (req.Artist != artists || req.Album != album) {
+			moveTo := ""
+			if req.Album != album {
+				moveTo = req.Album
+			}
+			var ok bool
+			artistName, ok = moveFromEdit(w, song.UserId, req.Artist, req.Merge, func(dup db.DuplicatePlays) (int, error) {
+				return db.MoveSong(song.UserId, songId, req.Artist, moveTo, dup)
+			})
+			if !ok {
+				return
+			}
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
 			"success":  "true",
-			"artist":   artist.Name,
+			"artist":   artistName,
 			"title":    title,
 			"username": username,
 		})
@@ -1201,9 +1261,24 @@ func albumBatchEditHandler() http.HandlerFunc {
 		}
 
 		artist, _ := db.GetArtistById(album.ArtistId)
+		artistName := artist.Name
+		if req.Artist = strings.TrimSpace(req.Artist); req.Artist != "" && req.Artist != artist.Name {
+			current, err := db.GetAlbumByName(album.UserId, title, album.ArtistId)
+			if err != nil {
+				http.Error(w, "Album not found", http.StatusNotFound)
+				return
+			}
+			var ok bool
+			artistName, ok = moveFromEdit(w, album.UserId, req.Artist, req.Merge, func(dup db.DuplicatePlays) (int, error) {
+				return db.MoveAlbum(album.UserId, current.Id, req.Artist, dup)
+			})
+			if !ok {
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
-			"success": "true", "username": username, "artist": artist.Name, "title": title,
+			"success": "true", "username": username, "artist": artistName, "title": title,
 		})
 	}
 }

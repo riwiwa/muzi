@@ -98,21 +98,13 @@ func scrobbleSubmitHandler() http.HandlerFunc {
 }
 
 func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (int, error) {
-	names, err := db.LoadArtistNames(userId)
+	all, err := db.LoadNames(userId)
 	if err != nil {
 		return 0, err
 	}
-	albums, err := db.LoadAlbumNames(userId)
-	if err != nil {
-		return 0, err
-	}
-	songs, err := db.LoadSongNames(userId)
-	if err != nil {
-		return 0, err
-	}
-	for i := range tracks {
-		tracks[i].Artist = names.Canonical(tracks[i].Artist)
-		tracks[i].SongName = songs.For(names.Split(tracks[i].Artist), tracks[i].SongName)
+	names, albums := all.Artists, all.Albums
+	for i, t := range tracks {
+		tracks[i].Artist, tracks[i].SongName, tracks[i].AlbumName, _ = all.Play(t.Artist, t.SongName, t.AlbumName, false)
 	}
 
 	artistIdMap := make(map[string][]int)

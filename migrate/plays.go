@@ -32,21 +32,13 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	}
 
 	// imports cover one user, and former artist names are stored as the current one
-	names, err := db.LoadArtistNames(plays[0].UserId)
+	all, err := db.LoadNames(plays[0].UserId)
 	if err != nil {
 		return 0, err
 	}
-	albums, err := db.LoadAlbumNames(plays[0].UserId)
-	if err != nil {
-		return 0, err
-	}
-	songs, err := db.LoadSongNames(plays[0].UserId)
-	if err != nil {
-		return 0, err
-	}
-	for i := range plays {
-		plays[i].Artist = names.Canonical(plays[i].Artist)
-		plays[i].SongName = songs.For(names.Split(plays[i].Artist), plays[i].SongName)
+	names, albums := all.Artists, all.Albums
+	for i, p := range plays {
+		plays[i].Artist, plays[i].SongName, plays[i].Album, _ = all.Play(p.Artist, p.SongName, p.Album, false)
 	}
 
 	artistIdMap, err := resolvePlayArtistIds(plays, names)

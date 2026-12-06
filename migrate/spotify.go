@@ -78,15 +78,7 @@ func ImportSpotify(tracks []SpotifyTrack,
 
 	// each play names one artist, even if it contains a comma; former names are stored as the
 	// current one, so they match plays already saved
-	names, err := db.LoadArtistNames(userId)
-	var albums db.AlbumNames
-	var songs db.SongNames
-	if err == nil {
-		albums, err = db.LoadAlbumNames(userId)
-	}
-	if err == nil {
-		songs, err = db.LoadSongNames(userId)
-	}
+	names, err := db.LoadNames(userId)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading artist aliases: %v\n", err)
 		if progressChan != nil {
@@ -94,11 +86,8 @@ func ImportSpotify(tracks []SpotifyTrack,
 		}
 		return
 	}
-	for i := range tracks {
-		_, artists := names.Single(tracks[i].Artist)
-		tracks[i].Name = songs.For(artists, tracks[i].Name)
-		tracks[i].credits = names.SingleCredits(tracks[i].Artist, tracks[i].Name)
-		tracks[i].Artist, _ = names.Single(tracks[i].Artist)
+	for i, t := range tracks {
+		tracks[i].Artist, tracks[i].Name, tracks[i].Album, tracks[i].credits = names.Play(t.Artist, t.Name, t.Album, true)
 	}
 
 	for batchStart < totalTracks {
@@ -149,7 +138,7 @@ func ImportSpotify(tracks []SpotifyTrack,
 			idx:          0,
 			userId:       userId,
 			artistIdMap:  artistIdMap,
-			albums:       albums,
+			albums:       names.Albums,
 		}
 
 		copyCount, err := db.Pool.CopyFrom(
