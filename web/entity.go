@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -230,27 +229,9 @@ func songPageHandler() http.HandlerFunc {
 			}
 		}
 
-		var artistNames []string
-		seenArtistIdsMap := make(map[int]bool)
-		rows, err := db.Pool.Query(context.Background(),
-			`SELECT DISTINCT artist_ids FROM history WHERE song_id = ANY($1)`,
-			songIds)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var artistIds []int
-				if err := rows.Scan(&artistIds); err == nil {
-					for _, id := range artistIds {
-						if !seenArtistIdsMap[id] {
-							seenArtistIdsMap[id] = true
-							a, err := db.GetArtistById(id)
-							if err == nil {
-								artistNames = append(artistNames, a.Name)
-							}
-						}
-					}
-				}
-			}
+		artistNames, err := db.CreditedArtists(userId, song.ArtistId, songIds)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot get song credits: %v\n", err)
 		}
 
 		pageStr := r.URL.Query().Get("page")
@@ -679,18 +660,14 @@ func albumPageHandler() http.HandlerFunc {
 		}
 		entries = inLocation(entries, userLoc(userId))
 
-		var artistNames []string
-		seenArtistIds := make(map[int]bool)
-		for _, e := range entries {
-			for _, artistId := range e.ArtistIds {
-				if !seenArtistIds[artistId] {
-					seenArtistIds[artistId] = true
-					a, err := db.GetArtistById(artistId)
-					if err == nil {
-						artistNames = append(artistNames, a.Name)
-					}
-				}
-			}
+		// from all its plays, not only this page's
+		songIds, err := db.AlbumSongIds(album.Id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot get album songs: %v\n", err)
+		}
+		artistNames, err := db.CreditedArtists(userId, album.ArtistId, songIds)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Cannot get album credits: %v\n", err)
 		}
 
 		albumData := AlbumData{

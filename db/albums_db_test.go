@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -101,5 +102,63 @@ func TestMergeAlbums(t *testing.T) {
 	names, _ = LoadAlbumNames(user)
 	if names.Canonical(artist, "Xavier") != "XAVIER" || names.Canonical(artist, "xavier") != "XAVIER" {
 		t.Error("former titles don't lead to the renamed album")
+	}
+}
+
+// An album's heading credits whoever most plays of one of its songs credit, from all its plays
+func TestCreditedArtists(t *testing.T) {
+	useTestDB(t)
+	ctx := context.Background()
+	var user int
+	err := Pool.QueryRow(ctx,
+		`INSERT INTO users (username, password) VALUES ('credits_' || md5(random()::text), 'x') RETURNING pk`).Scan(&user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		Pool.Exec(ctx, "DELETE FROM history WHERE user_id = $1; DELETE FROM users WHERE pk = $1", user)
+	})
+
+	ids := map[string]int{}
+	for _, name := range []string{"OsamaSon", "Che", "Amari Middleton"} {
+		ids[name], _, _ = GetOrCreateArtist(user, name)
+	}
+	at := time.Date(2025, 2, 1, 12, 0, 0, 0, time.UTC)
+	n := 0
+	play := func(song string, credits ...string) {
+		t.Helper()
+		var artistIds []int
+		for _, c := range credits {
+			artistIds = append(artistIds, ids[c])
+		}
+		n++
+		_, err := Pool.Exec(ctx,
+			`INSERT INTO history (user_id, timestamp, song_name, artist, album_name, platform, artist_id, artist_ids)
+			VALUES ($1, $2, $3, 'OsamaSon', 'psykotic', 'test', $4, $5)`,
+			user, at.Add(time.Duration(n)*time.Minute), song, artistIds[0], artistIds)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	play("FMJ (feat. Che)", "OsamaSon", "Che") // the oldest plays, off the album page's first page
+	for i := 0; i < 20; i++ {
+		play("Habits", "OsamaSon")
+	}
+	play("Habits", "OsamaSon", "Amari Middleton") // a songwriter one scrobbler lists
+	play("HABITS", "OsamaSon", "Amari Middleton") // and in a song saved in another case
+	if err := BackfillEntities(); err != nil {
+		t.Fatal(err)
+	}
+	album, _ := GetAlbumByName(user, "psykotic", ids["OsamaSon"])
+	songs, err := AlbumSongIds(album.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := CreditedArtists(user, ids["OsamaSon"], songs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"OsamaSon", "Che"}; !slices.Equal(got, want) {
+		t.Errorf("the album credits %q, want %q", got, want)
 	}
 }

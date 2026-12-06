@@ -1148,6 +1148,43 @@ func rewritePlays(ctx context.Context, tx pgx.Tx, userId int, column string, ids
 	return int(tag.RowsAffected()), err
 }
 
+// The artists credited on songs, as a page heading lists them: each one credited on most plays
+// of at least one of the songs (so a credit only one scrobbler adds, like a songwriter, isn't),
+// mainArtist first, then by plays. Titles count as one song in any case, so a song saved in two
+// cases isn't two chances for a stray credit.
+func CreditedArtists(userId, mainArtist int, songIds []int) ([]string, error) {
+	rows, err := Pool.Query(context.Background(),
+		`WITH plays AS (
+			SELECT lower(song_name) AS song, count(*) AS n FROM history
+			WHERE user_id = $1 AND song_id = ANY($2) GROUP BY 1
+		), credits AS (
+			SELECT lower(h.song_name) AS song, c.id AS artist_id, count(*) AS n
+			FROM history h, unnest(h.artist_ids) AS c(id)
+			WHERE h.user_id = $1 AND h.song_id = ANY($2)
+			GROUP BY 1, 2
+		)
+		SELECT a.name FROM credits c
+		JOIN plays p ON p.song = c.song
+		JOIN artists a ON a.id = c.artist_id
+		WHERE c.n * 2 > p.n
+		GROUP BY a.id, a.name
+		ORDER BY a.id = $3 DESC, sum(c.n) DESC, a.name`,
+		userId, songIds, mainArtist)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// The songs on an album
+func AlbumSongIds(albumId int) ([]int, error) {
+	rows, err := Pool.Query(context.Background(), "SELECT id FROM songs WHERE album_id = $1", albumId)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int])
+}
+
 // A page of a user's full history, newest first, with each play's artwork
 func GetHistory(userId, limit, offset int) ([]ScrobbleEntry, error) {
 	rows, err := Pool.Query(context.Background(),
