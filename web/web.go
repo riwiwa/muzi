@@ -177,6 +177,9 @@ func Start() {
 	r.Handle("/2.0/", scrobble.NewLastFMHandler())
 	r.Post("/1/submit-listens", http.HandlerFunc(scrobble.NewListenbrainzHandler().ServeHTTP))
 	r.Get("/1/validate-token", scrobble.ValidateListenbrainzToken)
+	r.Get("/1/user/{username}/listens", lbListensHandler)
+	r.Get("/1/user/{username}/playing-now", lbPlayingNowHandler)
+	r.Get("/1/user/{username}/listen-count", lbListenCountHandler)
 	r.Route("/scrobble/spotify", func(r chi.Router) {
 		r.Get("/authorize", http.HandlerFunc(scrobble.NewSpotifyHandler().ServeHTTP))
 		r.Get("/callback", http.HandlerFunc(scrobble.NewSpotifyHandler().ServeHTTP))

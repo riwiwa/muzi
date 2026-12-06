@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"muzi/db"
@@ -40,7 +41,16 @@ type NowPlaying struct {
 	UpdatedAt time.Time
 }
 
-var CurrentNowPlaying = make(map[int]map[string]NowPlaying)
+// What each user is playing, by source. Handlers and the Spotify poller use it at once, so it's
+// only touched with nowPlayingMu held.
+var (
+	nowPlaying   = make(map[int]map[string]NowPlaying)
+	nowPlayingMu sync.Mutex
+)
+
+// How long a now-playing track counts as playing when its length isn't known; ListenBrainz uses
+// the same
+const nowPlayingFallback = 10 * time.Minute
 
 func GenerateAPIKey() (string, error) {
 	bytes := make([]byte, 16)
@@ -252,39 +262,49 @@ func checkDuplicate(userId int, artist, songName string, timestamp time.Time) (b
 }
 
 func UpdateNowPlaying(np NowPlaying) {
-	if CurrentNowPlaying[np.UserId] == nil {
-		CurrentNowPlaying[np.UserId] = make(map[string]NowPlaying)
+	nowPlayingMu.Lock()
+	defer nowPlayingMu.Unlock()
+	if nowPlaying[np.UserId] == nil {
+		nowPlaying[np.UserId] = make(map[string]NowPlaying)
 	}
-	CurrentNowPlaying[np.UserId][np.Platform] = np
+	nowPlaying[np.UserId][np.Platform] = np
 }
 
+// What a user is playing, from the first source that says so: Last.fm-compatible clients,
+// Spotify, then ListenBrainz clients. A track stops counting once it would have ended (MsPlayed
+// holds its length), so one a client never said it finished doesn't stay "playing".
 func GetNowPlaying(userId int) (NowPlaying, bool) {
-	platforms := CurrentNowPlaying[userId]
-	if platforms == nil {
-		return NowPlaying{}, false
-	}
-	np, ok := platforms["lastfm_api"]
-	if ok && np.SongName != "" {
-		return np, true
-	}
-	np, ok = platforms["spotify"]
-	if ok && np.SongName != "" {
-		return np, true
-	}
-	np, ok = platforms["listenbrainz"]
-	if ok && np.SongName != "" {
+	nowPlayingMu.Lock()
+	defer nowPlayingMu.Unlock()
+	for _, platform := range []string{"lastfm_api", "spotify", "listenbrainz"} {
+		np, ok := nowPlaying[userId][platform]
+		if !ok || np.SongName == "" {
+			continue
+		}
+		length := nowPlayingFallback
+		if np.MsPlayed > 0 {
+			length = time.Duration(np.MsPlayed) * time.Millisecond
+		}
+		if time.Since(np.UpdatedAt) > length {
+			delete(nowPlaying[userId], platform)
+			continue
+		}
 		return np, true
 	}
 	return NowPlaying{}, false
 }
 
 func ClearNowPlaying(userId int) {
-	delete(CurrentNowPlaying, userId)
+	nowPlayingMu.Lock()
+	defer nowPlayingMu.Unlock()
+	delete(nowPlaying, userId)
 }
 
 func ClearNowPlayingPlatform(userId int, platform string) {
-	if CurrentNowPlaying[userId] != nil {
-		delete(CurrentNowPlaying[userId], platform)
+	nowPlayingMu.Lock()
+	defer nowPlayingMu.Unlock()
+	if nowPlaying[userId] != nil {
+		delete(nowPlaying[userId], platform)
 	}
 }
 
