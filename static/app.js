@@ -34,7 +34,13 @@
       headers: headers,
       body: body ? JSON.stringify(body) : undefined
     }).then(function (res) {
-      if (!res.ok) return res.text().then(function (t) { throw new Error(t || res.statusText); });
+      if (!res.ok) {
+        return res.text().then(function (t) {
+          var err = new Error(t || res.statusText);
+          err.status = res.status;
+          throw err;
+        });
+      }
       return res;
     });
   }
@@ -190,26 +196,60 @@
   }
 
   var editForm = $('#editForm');
+  var mergePrompt = $('#mergePrompt');
+  function plays(n) { return n + (n === 1 ? ' play' : ' plays'); }
+
+  // merge is set once the user has chosen which of two same-named artists to keep
+  function saveEdit(merge) {
+    var entity = editForm.dataset.entity;
+    var data = {};
+    $$('input, textarea', editForm).forEach(function (el) {
+      if (el.name) data[el.name] = el.value;
+    });
+    if (merge) data.merge = merge;
+    request('PATCH', '/api/' + entity + '/' + editForm.dataset.id + '/batch', data)
+      .then(function (res) { return res.json(); })
+      .then(function (r) {
+        if (r.skipped) alert(plays(r.skipped) + ' kept their old artist name because they would duplicate an existing play.');
+        // a renamed song or artist lives at a new URL
+        if (entity === 'song' && r.artist && r.title && r.username) {
+          window.location.href = '/profile/' + r.username + '/song/' +
+            encodeURIComponent(r.artist) + '/' + encodeURIComponent(r.title);
+        } else if (entity === 'artist' && r.name && r.username) {
+          window.location.href = '/profile/' + r.username + '/artist/' + encodeURIComponent(r.name);
+        } else {
+          window.location.reload();
+        }
+      })
+      .catch(function (err) {
+        if (err.status === 409 && mergePrompt) {
+          var c = JSON.parse(err.message);
+          $('#mergeText').textContent = '\u201c' + c.conflict.name + '\u201d already exists with ' +
+            plays(c.conflict.plays) + ' (this one has ' + plays(c.plays) + '). Merge them? Their plays, ' +
+            'albums and songs are combined under the artist you keep, which also keeps its own image, ' +
+            'bio and IDs, filling in any it lacks from the other.';
+          mergePrompt.hidden = false;
+          return;
+        }
+        alert('Could not save: ' + err.message);
+      });
+  }
+
   if (editForm) {
     editForm.addEventListener('submit', function (e) {
       e.preventDefault();
-      var entity = editForm.dataset.entity;
-      var data = {};
-      $$('input, textarea', editForm).forEach(function (el) {
-        if (el.name) data[el.name] = el.value;
+      saveEdit();
+    });
+    // editing the name again drops a pending merge question
+    if (editForm.elements.name) {
+      editForm.elements.name.addEventListener('input', function () {
+        if (mergePrompt) mergePrompt.hidden = true;
       });
-      request('PATCH', '/api/' + entity + '/' + editForm.dataset.id + '/batch', data)
-        .then(function (res) { return res.json(); })
-        .then(function (r) {
-          // a renamed song lives at a new URL
-          if (entity === 'song' && r.artist && r.title && r.username) {
-            window.location.href = '/profile/' + r.username + '/song/' +
-              encodeURIComponent(r.artist) + '/' + encodeURIComponent(r.title);
-          } else {
-            window.location.reload();
-          }
-        })
-        .catch(function (err) { alert('Could not save: ' + err.message); });
+    }
+  }
+  if (mergePrompt) {
+    $$('[data-merge]', mergePrompt).forEach(function (btn) {
+      btn.addEventListener('click', function () { saveEdit(btn.dataset.merge); });
     });
   }
 
@@ -274,7 +314,6 @@
     function selectedIds() {
       return boxes.filter(function (cb) { return cb.checked; }).map(function (cb) { return parseInt(cb.value, 10); });
     }
-    function plays(n) { return n + ' play' + (n === 1 ? '' : 's'); }
     function updateSelection() {
       var n = selectedIds().length;
       $('#selectCount').textContent = n + ' selected';

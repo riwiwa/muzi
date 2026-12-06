@@ -38,6 +38,9 @@ func CreateAllTables() error {
 	if err := CreateSongsTable(); err != nil {
 		return err
 	}
+	if err := CreateArtistAliasesTable(); err != nil {
+		return err
+	}
 	if err := AddHistoryEntityColumns(); err != nil {
 		return err
 	}
@@ -256,6 +259,23 @@ func CreateSongsTable() error {
 		CREATE INDEX IF NOT EXISTS idx_songs_user_title_trgm ON songs USING gin(title gin_trgm_ops);`)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating songs table: %v\n", err)
+		return err
+	}
+	return nil
+}
+
+// Names an artist was renamed or merged from, so scrobbles still using an old name land on it
+func CreateArtistAliasesTable() error {
+	_, err := Pool.Exec(context.Background(),
+		`CREATE TABLE IF NOT EXISTS artist_aliases (
+			user_id INTEGER NOT NULL REFERENCES users(pk) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			artist_id INTEGER NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+			PRIMARY KEY (user_id, name)
+		);
+		CREATE INDEX IF NOT EXISTS idx_artist_aliases_artist ON artist_aliases(artist_id);`)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating artist_aliases table: %v\n", err)
 		return err
 	}
 	return nil

@@ -2,12 +2,14 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/jackc/pgtype"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type Artist struct {
@@ -55,8 +57,16 @@ func GetOrCreateArtist(userId int, name string) (int, bool, error) {
 		return id, false, nil
 	}
 
+	// a name the user renamed or merged away belongs to the artist it became
 	err = Pool.QueryRow(context.Background(),
-		`INSERT INTO artists (user_id, name) VALUES ($1, $2) 
+		"SELECT artist_id FROM artist_aliases WHERE user_id = $1 AND name = $2",
+		userId, name).Scan(&id)
+	if err == nil {
+		return id, false, nil
+	}
+
+	err = Pool.QueryRow(context.Background(),
+		`INSERT INTO artists (user_id, name) VALUES ($1, $2)
 		ON CONFLICT (user_id, name) DO UPDATE SET name = EXCLUDED.name
 		RETURNING id`,
 		userId, name).Scan(&id)
@@ -91,11 +101,15 @@ func GetArtistById(id int) (Artist, error) {
 	return artist, nil
 }
 
+// Falls back to the artist a former name was renamed or merged into, so old links keep working
 func GetArtistByName(userId int, name string) (Artist, error) {
 	var artist Artist
 	var imageUrlPg, bioPg, spotifyIdPg, musicbrainzIdPg pgtype.Text
 	err := Pool.QueryRow(context.Background(),
-		"SELECT id, user_id, name, image_url, bio, spotify_id, musicbrainz_id FROM artists WHERE user_id = $1 AND name = $2",
+		`SELECT id, user_id, name, image_url, bio, spotify_id, musicbrainz_id FROM artists
+		WHERE user_id = $1 AND (name = $2 OR id = (
+			SELECT artist_id FROM artist_aliases WHERE user_id = $1 AND name = $2))
+		ORDER BY name = $2 DESC LIMIT 1`,
 		userId, name).Scan(&artist.Id, &artist.UserId, &artist.Name, &imageUrlPg, &bioPg, &spotifyIdPg, &musicbrainzIdPg)
 	if err != nil {
 		return Artist{}, err
@@ -780,23 +794,188 @@ func GetSongStats(userId, songId int) (int, error) {
 	return count, err
 }
 
-func MergeArtists(userId int, fromArtistId, toArtistId int) error {
-	_, err := Pool.Exec(context.Background(),
-		`UPDATE history SET artist_id = $1 WHERE user_id = $2 AND artist_id = $3`,
-		toArtistId, userId, fromArtistId)
-	if err != nil {
-		return err
+var (
+	ErrArtistNotFound  = errors.New("artist not found")
+	ErrArtistNameTaken = errors.New("another artist already has that name")
+)
+
+// Moves everything filed under one of a user's artists to another, deletes the first and names
+// the one kept. Albums and songs the two share are folded together, and the kept artist takes
+// over any image, bio or IDs it lacks. Plays scrobbled under either old name are renamed too,
+// except ones that would duplicate an existing play (same song and time), which are counted as
+// skipped and keep their old artist text.
+func MergeArtists(userId, fromArtistId, toArtistId int, name string) (skipped int, err error) {
+	ctx := context.Background()
+	if fromArtistId == toArtistId {
+		return 0, errors.New("cannot merge an artist into itself")
 	}
-	_, err = Pool.Exec(context.Background(),
-		`UPDATE songs SET artist_id = $1 WHERE user_id = $2 AND artist_id = $3`,
-		toArtistId, userId, fromArtistId)
+	tx, err := Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = Pool.Exec(context.Background(),
-		`DELETE FROM artists WHERE id = $1 AND user_id = $2`,
-		fromArtistId, userId)
-	return err
+	defer tx.Rollback(ctx)
+
+	var oldNames []string
+	rows, err := tx.Query(ctx,
+		"SELECT name FROM artists WHERE user_id = $1 AND id IN ($2, $3) FOR UPDATE",
+		userId, fromArtistId, toArtistId)
+	if err != nil {
+		return 0, err
+	}
+	oldNames, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	if len(oldNames) != 2 {
+		return 0, ErrArtistNotFound
+	}
+
+	// each song's (artist, album) once the merge is done, with the duplicates that creates
+	// pointed at one song to keep, preferring the kept artist's own
+	all := []any{userId, fromArtistId, toArtistId}
+	user := []any{userId}
+	steps := []struct {
+		what, sql string
+		args      []any
+	}{
+		{"mapping songs", `CREATE TEMP TABLE merge_songs ON COMMIT DROP AS
+			WITH twin AS (
+				SELECT f.id AS from_album, t.id AS to_album
+				FROM albums f JOIN albums t ON t.user_id = f.user_id AND t.title = f.title AND t.artist_id = $3
+				WHERE f.user_id = $1 AND f.artist_id = $2
+			), keyed AS (
+				SELECT s.id, s.title,
+					CASE WHEN s.artist_id = $2 THEN $3 ELSE s.artist_id END AS artist_id,
+					COALESCE(tw.to_album, s.album_id) AS album_id,
+					s.artist_id = $3 AND tw.to_album IS NULL AS own
+				FROM songs s LEFT JOIN twin tw ON tw.from_album = s.album_id
+				WHERE s.user_id = $1
+			)
+			SELECT id, artist_id, album_id, first_value(id) OVER (
+				PARTITION BY title, artist_id, album_id ORDER BY own DESC, id) AS keep
+			FROM keyed`, all},
+		{"relinking plays to kept songs", `UPDATE history h SET song_id = m.keep
+			FROM merge_songs m WHERE h.user_id = $1 AND h.song_id = m.id AND m.id <> m.keep`, user},
+		{"deleting duplicate songs", `DELETE FROM songs
+			WHERE user_id = $1 AND id IN (SELECT id FROM merge_songs WHERE id <> keep)`, user},
+		{"moving songs", `UPDATE songs s SET artist_id = m.artist_id, album_id = m.album_id
+			FROM merge_songs m
+			WHERE s.user_id = $1 AND s.id = m.id
+				AND (s.artist_id IS DISTINCT FROM m.artist_id OR s.album_id IS DISTINCT FROM m.album_id)`, user},
+		{"filling in shared albums", `UPDATE albums t SET
+				cover_url = COALESCE(t.cover_url, f.cover_url),
+				cover_source = CASE WHEN t.cover_url IS NULL THEN f.cover_source ELSE t.cover_source END,
+				cover_fetched_at = CASE WHEN t.cover_url IS NULL THEN f.cover_fetched_at ELSE t.cover_fetched_at END,
+				spotify_id = COALESCE(NULLIF(t.spotify_id, ''), f.spotify_id),
+				musicbrainz_id = COALESCE(NULLIF(t.musicbrainz_id, ''), f.musicbrainz_id)
+			FROM albums f
+			WHERE f.user_id = $1 AND f.artist_id = $2 AND t.user_id = $1 AND t.artist_id = $3 AND t.title = f.title`, all},
+		{"deleting duplicate albums", `DELETE FROM albums f USING albums t
+			WHERE f.user_id = $1 AND f.artist_id = $2 AND t.user_id = $1 AND t.artist_id = $3 AND t.title = f.title`, all},
+		{"moving albums", `UPDATE albums SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
+		{"moving plays", `UPDATE history SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
+		// a play credited to both artists lists the kept one once, where it first appeared
+		{"moving play credits", `UPDATE history SET artist_ids = ARRAY(
+				SELECT x FROM unnest(array_replace(artist_ids, $2, $3)) WITH ORDINALITY u(x, i)
+				GROUP BY x ORDER BY min(i))
+			WHERE user_id = $1 AND $2 = ANY(artist_ids)`, all},
+		{"filling in the kept artist", `UPDATE artists t SET
+				image_url = COALESCE(t.image_url, f.image_url),
+				image_source = CASE WHEN t.image_url IS NULL THEN f.image_source ELSE t.image_source END,
+				image_fetched_at = CASE WHEN t.image_url IS NULL THEN f.image_fetched_at ELSE t.image_fetched_at END,
+				bio = COALESCE(NULLIF(t.bio, ''), f.bio),
+				spotify_id = COALESCE(NULLIF(t.spotify_id, ''), f.spotify_id),
+				musicbrainz_id = COALESCE(NULLIF(t.musicbrainz_id, ''), f.musicbrainz_id)
+			FROM artists f WHERE t.user_id = $1 AND t.id = $3 AND f.id = $2`, all},
+		{"deleting the merged artist", `DELETE FROM artists WHERE user_id = $1 AND id = $2`, all[:2]},
+	}
+	for _, s := range steps {
+		if _, err := tx.Exec(ctx, s.sql, s.args...); err != nil {
+			return 0, fmt.Errorf("%s: %w", s.what, err)
+		}
+	}
+
+	_, err = tx.Exec(ctx, "UPDATE artist_aliases SET artist_id = $1 WHERE artist_id = $2", toArtistId, fromArtistId)
+	if err != nil {
+		return 0, fmt.Errorf("moving aliases: %w", err)
+	}
+	if skipped, err = renameArtistTx(ctx, tx, userId, toArtistId, oldNames, name); err != nil {
+		return 0, err
+	}
+	return skipped, tx.Commit(ctx)
+}
+
+// Renames one of a user's artists, and their plays scrobbled under its old name (see MergeArtists
+// for skipped). Scrobbles still using the old name are filed under it from now on.
+func RenameArtist(userId, artistId int, name string) (skipped int, err error) {
+	ctx := context.Background()
+	tx, err := Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	var oldName string
+	err = tx.QueryRow(ctx, "SELECT name FROM artists WHERE user_id = $1 AND id = $2 FOR UPDATE",
+		userId, artistId).Scan(&oldName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrArtistNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if oldName == name {
+		return 0, nil
+	}
+	if skipped, err = renameArtistTx(ctx, tx, userId, artistId, []string{oldName}, name); err != nil {
+		return 0, err
+	}
+	return skipped, tx.Commit(ctx)
+}
+
+// Gives an artist its new name, keeps the old ones as aliases and renames plays scrobbled under
+// them; of plays that would collide with an existing one or each other, only the first is renamed
+func renameArtistTx(ctx context.Context, tx pgx.Tx, userId, artistId int, oldNames []string,
+	name string) (skipped int, err error) {
+	_, err = tx.Exec(ctx, "UPDATE artists SET name = $1 WHERE id = $2", name, artistId)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return 0, ErrArtistNameTaken
+	}
+	if err != nil {
+		return 0, fmt.Errorf("renaming the artist: %w", err)
+	}
+
+	_, err = tx.Exec(ctx, "DELETE FROM artist_aliases WHERE user_id = $1 AND name = $2", userId, name)
+	if err != nil {
+		return 0, fmt.Errorf("clearing the new name's alias: %w", err)
+	}
+	_, err = tx.Exec(ctx,
+		`INSERT INTO artist_aliases (user_id, name, artist_id)
+		SELECT $1, n, $2 FROM unnest($4::text[]) n WHERE n <> $3
+		ON CONFLICT (user_id, name) DO UPDATE SET artist_id = EXCLUDED.artist_id`,
+		userId, artistId, name, oldNames)
+	if err != nil {
+		return 0, fmt.Errorf("saving aliases: %w", err)
+	}
+
+	_, err = tx.Exec(ctx,
+		`UPDATE history h SET artist = $3
+		WHERE h.id IN (
+			SELECT DISTINCT ON (song_name, timestamp) id FROM history
+			WHERE user_id = $1 AND artist = ANY($2) AND artist <> $3
+			ORDER BY song_name, timestamp, id)
+		AND NOT EXISTS (
+			SELECT 1 FROM history o
+			WHERE o.user_id = h.user_id AND o.song_name = h.song_name AND o.artist = $3 AND o.timestamp = h.timestamp)`,
+		userId, oldNames, name)
+	if err != nil {
+		return 0, fmt.Errorf("renaming plays: %w", err)
+	}
+	err = tx.QueryRow(ctx,
+		"SELECT count(*) FROM history WHERE user_id = $1 AND artist = ANY($2) AND artist <> $3",
+		userId, oldNames, name).Scan(&skipped)
+	return skipped, err
 }
 
 // A page of a user's full history, newest first, with each play's artwork

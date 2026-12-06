@@ -44,6 +44,13 @@
         <label>Spotify ID <input type="text" name="spotify_id" value="{{.Artist.SpotifyId}}"></label>
         <label>MusicBrainz ID <input type="text" name="musicbrainz_id" value="{{.Artist.MusicbrainzId}}"></label>
         <p class="modal-hint">Click the artwork to upload your own image.</p>
+        <div id="mergePrompt" hidden>
+          <p class="modal-hint" id="mergeText" role="alert"></p>
+          <div class="modal-buttons">
+            <button type="button" data-merge="this">Keep this artist</button>
+            <button type="button" data-merge="other">Keep the other</button>
+          </div>
+        </div>
         <div class="modal-buttons">
           <button type="button" class="reset-image-btn" onclick="resetImage('artist', {{.Artist.Id}}, 'image_url')">Use automatic image</button>
           <button type="button" onclick="closeEditModal()">Cancel</button>

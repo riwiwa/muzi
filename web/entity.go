@@ -310,6 +310,45 @@ func songPageHandler() http.HandlerFunc {
 	}
 }
 
+// Renames an artist from an edit. When another of the user's artists already has the name, it
+// answers 409 with that artist so the user can choose, unless merge already says which of the two
+// to keep ("this" or "other"). Returns the plays left under an old name (see db.MergeArtists), and
+// false if it has written an error response.
+func renameArtist(w http.ResponseWriter, artist db.Artist, name, merge string) (skipped int, ok bool) {
+	if name == "" || name == artist.Name {
+		return 0, true
+	}
+	skipped, err := db.RenameArtist(artist.UserId, artist.Id, name)
+	if errors.Is(err, db.ErrArtistNameTaken) {
+		var other db.Artist
+		other, err = db.GetArtistByName(artist.UserId, name)
+		if err == nil {
+			switch merge {
+			case "this":
+				skipped, err = db.MergeArtists(artist.UserId, other.Id, artist.Id, name)
+			case "other":
+				skipped, err = db.MergeArtists(artist.UserId, artist.Id, other.Id, name)
+			default:
+				plays, _ := db.GetArtistStats(artist.UserId, artist.Id)
+				otherPlays, _ := db.GetArtistStats(artist.UserId, other.Id)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(map[string]any{
+					"conflict": map[string]any{"name": other.Name, "plays": otherPlays},
+					"plays":    plays,
+				})
+				return 0, false
+			}
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error renaming artist: %v\n", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return 0, false
+	}
+	return skipped, true
+}
+
 func editArtistHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		username := getLoggedInUsername(r)
@@ -335,10 +374,18 @@ func editArtistHandler() http.HandlerFunc {
 		spotifyId := r.Form.Get("spotify_id")
 		musicbrainzId := r.Form.Get("musicbrainz_id")
 
-		err = db.UpdateArtist(artistId, name, imageUrl, bio, spotifyId, musicbrainzId)
+		artist, err := db.GetArtistById(artistId)
+		if err != nil {
+			http.Error(w, "Artist not found", http.StatusNotFound)
+			return
+		}
+		err = db.UpdateArtist(artistId, artist.Name, imageUrl, bio, spotifyId, musicbrainzId)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error updating artist: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if _, ok := renameArtist(w, artist, name, r.Form.Get("merge")); !ok {
 			return
 		}
 
@@ -573,6 +620,7 @@ type BatchEditRequest struct {
 	Title         string `json:"title"`
 	CoverUrl      string `json:"cover_url"`
 	Duration      int    `json:"duration"`
+	Merge         string `json:"merge"`
 }
 
 func artistInlineEditHandler() http.HandlerFunc {
@@ -608,15 +656,14 @@ func artistInlineEditHandler() http.HandlerFunc {
 		var updateErr error
 		switch field {
 		case "name":
-			artist, _ := db.GetArtistById(artistId)
-			updateErr = db.UpdateArtist(
-				artistId,
-				req.Value,
-				artist.ImageUrl,
-				artist.Bio,
-				artist.SpotifyId,
-				artist.MusicbrainzId,
-			)
+			artist, err := db.GetArtistById(artistId)
+			if err != nil {
+				http.Error(w, "Artist not found", http.StatusNotFound)
+				return
+			}
+			if _, ok := renameArtist(w, artist, req.Value, ""); !ok {
+				return
+			}
 		case "bio":
 			artist, _ := db.GetArtistById(artistId)
 			updateErr = db.UpdateArtist(
@@ -681,7 +728,11 @@ func artistBatchEditHandler() http.HandlerFunc {
 			return
 		}
 
-		artist, _ := db.GetArtistById(artistId)
+		artist, err := db.GetArtistById(artistId)
+		if err != nil {
+			http.Error(w, "Artist not found", http.StatusNotFound)
+			return
+		}
 
 		name := artist.Name
 		bio := artist.Bio
@@ -705,15 +756,22 @@ func artistBatchEditHandler() http.HandlerFunc {
 			musicbrainzId = req.MusicbrainzId
 		}
 
-		updateErr := db.UpdateArtist(artistId, name, imageUrl, bio, spotifyId, musicbrainzId)
+		// other fields first, so a merge into another artist can carry them over
+		updateErr := db.UpdateArtist(artistId, artist.Name, imageUrl, bio, spotifyId, musicbrainzId)
 		if updateErr != nil {
 			fmt.Fprintf(os.Stderr, "Error updating artist: %v\n", updateErr)
 			http.Error(w, updateErr.Error(), http.StatusInternalServerError)
 			return
 		}
+		skipped, ok := renameArtist(w, artist, name, req.Merge)
+		if !ok {
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"success": "true"})
+		json.NewEncoder(w).Encode(map[string]any{
+			"success": "true", "username": username, "name": name, "skipped": skipped,
+		})
 	}
 }
 
