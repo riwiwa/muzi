@@ -478,20 +478,16 @@ func GetSongByName(userId int, title string, artistId int) (Song, error) {
 	return song, nil
 }
 
+// Songs with this title, or the same one with or without credits ("(feat. X)"), exact matches
+// first; by the artist, unless artistId is 0
 func GetSongsByName(userId int, title string, artistId int) ([]Song, error) {
-	var query string
-	var args []interface{}
-	if artistId > 0 {
-		query = `SELECT id, user_id, title, artist_id, album_id, duration_ms, spotify_id, musicbrainz_id,
+	base, _ := SplitTitle(title)
+	query := `SELECT id, user_id, title, artist_id, album_id, duration_ms, spotify_id, musicbrainz_id,
 			COALESCE(image_url, '')
-			FROM songs WHERE user_id = $1 AND title = $2 AND artist_id = $3 ORDER BY id`
-		args = []interface{}{userId, title, artistId}
-	} else {
-		query = `SELECT id, user_id, title, artist_id, album_id, duration_ms, spotify_id, musicbrainz_id,
-			COALESCE(image_url, '')
-			FROM songs WHERE user_id = $1 AND title = $2 ORDER BY id`
-		args = []interface{}{userId, title}
-	}
+		FROM songs WHERE user_id = $1 AND (title = $2 OR ` + baseTitleSQL("title") + ` = $3)
+			AND ($4 = 0 OR artist_id = $4)
+		ORDER BY title = $2 DESC, id`
+	args := []interface{}{userId, title, base, artistId}
 
 	rows, err := Pool.Query(context.Background(), query, args...)
 	if err != nil {
@@ -761,16 +757,24 @@ func GetTopAlbums(userId int, limit int, startDate, endDate *time.Time) ([]TopAl
 }
 
 func GetTopTracks(userId int, limit int, startDate, endDate *time.Time) ([]TopTrack, error) {
+	// a song counts once whatever its title credits and however its artists were listed: by its
+	// title without credits and its first artist (titles are only parsed once per distinct play)
 	rows, err := Pool.Query(context.Background(),
-		`SELECT h.song_name, h.artist, COALESCE(MAX(COALESCE(s.image_url, al.cover_url)), ''),
-			COUNT(*) AS listen_count
-		FROM history h
-		LEFT JOIN songs s ON s.id = h.song_id
-		LEFT JOIN albums al ON al.id = s.album_id
-		WHERE h.user_id = $1
-			AND ($2::timestamptz IS NULL OR h.timestamp >= $2)
-			AND ($3::timestamptz IS NULL OR h.timestamp <= $3)
-		GROUP BY h.song_name, h.artist
+		`WITH plays AS (
+			SELECT h.song_name, h.artist_id, h.artist, MAX(COALESCE(s.image_url, al.cover_url)) AS cover,
+				COUNT(*) AS n
+			FROM history h
+			LEFT JOIN songs s ON s.id = h.song_id
+			LEFT JOIN albums al ON al.id = s.album_id
+			WHERE h.user_id = $1
+				AND ($2::timestamptz IS NULL OR h.timestamp >= $2)
+				AND ($3::timestamptz IS NULL OR h.timestamp <= $3)
+			GROUP BY h.song_name, h.artist_id, h.artist
+		)
+		SELECT `+baseTitleSQL("p.song_name")+` AS title, COALESCE(a.name, p.artist) AS artist,
+			COALESCE(MAX(p.cover), ''), SUM(p.n)::int AS listen_count
+		FROM plays p LEFT JOIN artists a ON a.id = p.artist_id
+		GROUP BY 1, 2
 		ORDER BY listen_count DESC
 		LIMIT $4`,
 		userId, startDate, endDate, limit)
@@ -978,9 +982,11 @@ func renameArtistTx(ctx context.Context, tx pgx.Tx, userId, artistId int, oldNam
 		return 0, fmt.Errorf("renaming the artist: %w", err)
 	}
 
-	_, err = tx.Exec(ctx, "DELETE FROM artist_aliases WHERE user_id = $1 AND name = $2", userId, name)
-	if err != nil {
-		return 0, fmt.Errorf("clearing the new name's alias: %w", err)
+	for _, table := range []string{"artist_aliases", "artist_splits"} {
+		_, err = tx.Exec(ctx, "DELETE FROM "+table+" WHERE user_id = $1 AND name = $2", userId, name)
+		if err != nil {
+			return 0, fmt.Errorf("clearing the new name's alias: %w", err)
+		}
 	}
 	_, err = tx.Exec(ctx,
 		`INSERT INTO artist_aliases (user_id, name, artist_id)

@@ -49,7 +49,7 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	rows := make([][]any, 0, len(plays))
 	for _, p := range plays {
 		var artistIds []int
-		for _, name := range names.Split(p.Artist) {
+		for _, name := range names.Credits(p.Artist, p.SongName) {
 			if ids, ok := artistIdMap[name]; ok {
 				artistIds = append(artistIds, ids...)
 			}
@@ -115,7 +115,7 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 func resolvePlayArtistIds(plays []Play, names db.ArtistNames) (map[string][]int, error) {
 	artistIdMap := make(map[string][]int)
 	for _, p := range plays {
-		for _, name := range names.Split(p.Artist) {
+		for _, name := range names.Credits(p.Artist, p.SongName) {
 			if _, exists := artistIdMap[name]; !exists {
 				artistId, _, err := db.GetOrCreateArtist(p.UserId, name)
 				if err != nil {

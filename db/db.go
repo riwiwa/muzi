@@ -266,7 +266,8 @@ func CreateSongsTable() error {
 	return nil
 }
 
-// Names an artist was renamed or merged from, so scrobbles still using an old name land on it
+// Names an artist was renamed or merged from, so scrobbles still using an old name land on it,
+// and names of artists split into several (artist_splits.artists lists them, as scrobbles do)
 func CreateArtistAliasesTable() error {
 	_, err := Pool.Exec(context.Background(),
 		`CREATE TABLE IF NOT EXISTS artist_aliases (
@@ -275,7 +276,13 @@ func CreateArtistAliasesTable() error {
 			artist_id INTEGER NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
 			PRIMARY KEY (user_id, name)
 		);
-		CREATE INDEX IF NOT EXISTS idx_artist_aliases_artist ON artist_aliases(artist_id);`)
+		CREATE INDEX IF NOT EXISTS idx_artist_aliases_artist ON artist_aliases(artist_id);
+		CREATE TABLE IF NOT EXISTS artist_splits (
+			user_id INTEGER NOT NULL REFERENCES users(pk) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			artists TEXT NOT NULL,
+			PRIMARY KEY (user_id, name)
+		);`)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating artist_aliases table: %v\n", err)
 		return err

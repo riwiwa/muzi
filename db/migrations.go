@@ -30,6 +30,7 @@ var migrations = []migration{
 	}},
 	{2, "rejoin artist names with commas that Spotify imports split apart", repairSplitArtists},
 	{3, "split artists on • by default", addDefaultArtistDelimiters},
+	{4, "credit artists featured in song titles", creditFeaturedArtists},
 }
 
 // Applies any migrations that haven't run yet, in version order

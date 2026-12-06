@@ -225,7 +225,15 @@
           var c = JSON.parse(err.message);
           var dupes = c.duplicates ? ' ' + plays(c.duplicates) + (c.duplicates === 1 ? ' is' : ' are') +
             ' the same listen saved under both names and will be removed, keeping one of each.' : '';
-          if (c.conflict) {
+          var choices = ['rename'];
+          if (c.split) {
+            choices = ['split', 'whole'];
+            $('#mergeText').textContent = 'That names ' + c.split.length + ' artists: ' +
+              c.split.slice(0, -1).join(', ') + ' and ' + c.split[c.split.length - 1] + '. Split this ' +
+              'artist into them? Its plays will credit each of them, its songs go to ' + c.split[0] +
+              ', and scrobbles still using its name are split the same way.' + dupes;
+          } else if (c.conflict) {
+            choices = ['this', 'other'];
             $('#mergeText').textContent = '\u201c' + c.conflict.name + '\u201d already exists with ' +
               plays(c.conflict.plays) + ' (this one has ' + plays(c.plays) + '). Merge them? Their plays, ' +
               'albums and songs are combined under the artist you keep, which also keeps its own image, ' +
@@ -234,7 +242,7 @@
             $('#mergeText').textContent = 'Renaming makes some plays match ones already saved under the new name.' + dupes;
           }
           $$('[data-merge]', mergePrompt).forEach(function (btn) {
-            btn.hidden = (btn.dataset.merge === 'rename') === Boolean(c.conflict);
+            btn.hidden = choices.indexOf(btn.dataset.merge) < 0;
           });
           mergePrompt.hidden = false;
           return;

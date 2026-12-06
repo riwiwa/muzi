@@ -254,3 +254,180 @@ func TestResplitArtists(t *testing.T) {
 		t.Errorf("Ecco2k exists: %v, Bladee exists: %v; want false, true", artistExists("Ecco2k"), artistExists("Bladee"))
 	}
 }
+
+// The SQL version of SplitTitle's base title must agree with it, or top tracks and song pages
+// wouldn't group songs the way they're credited
+func TestBaseTitleSQL(t *testing.T) {
+	useTestDB(t)
+	for _, title := range []string{"Seen A Lot Of Things (feat. ksuuvi)", "Alive (with Offset & 2 Chainz)",
+		"Song [Feat. A] (Live)", "Baby I'm Yours - feat. Irfrane", "bladeecity Ft. Yung Lean",
+		"Song (FEATURING A) (with B)", "Benzo (With Me Eternal)", "Song feat. A (Remix)", "(feat. X)", "Plain"} {
+		var got string
+		if err := Pool.QueryRow(context.Background(), "SELECT "+baseTitleSQL("$1::text"), title).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if want, _ := SplitTitle(title); got != want {
+			t.Errorf("SQL base title of %q is %q, Go's is %q", title, got, want)
+		}
+	}
+}
+
+// A song scrobbled as "xaviersobased & ksuuvi" locally and as "... (feat. ksuuvi)" by xaviersobased
+// on Spotify
+func TestSplitArtistAndFeaturedCredits(t *testing.T) {
+	useTestDB(t)
+	ctx := context.Background()
+	var user int
+	err := Pool.QueryRow(ctx,
+		`INSERT INTO users (username, password) VALUES ('splitartist_' || md5(random()::text), 'x') RETURNING pk`).Scan(&user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		Pool.Exec(ctx, "DELETE FROM history WHERE user_id = $1; DELETE FROM users WHERE pk = $1", user)
+	})
+
+	at := time.Date(2024, 9, 1, 12, 0, 0, 0, time.UTC)
+	n := 0
+	play := func(platform, song, text string, credits ...string) {
+		t.Helper()
+		var ids []int
+		for _, c := range credits {
+			id, _, err := GetOrCreateArtist(user, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		n++
+		_, err := Pool.Exec(ctx,
+			`INSERT INTO history (user_id, timestamp, song_name, artist, album_name, platform, artist_id, artist_ids, ms_played)
+			VALUES ($1, $2, $3, $4, 'Xavier', $5, $6, $7, 1000)`,
+			user, at.Add(time.Duration(n)*time.Hour), song, text, platform, ids[0], ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	play("spotify", "Seen A Lot Of Things (feat. ksuuvi)", "xaviersobased", "xaviersobased")
+	play("spotify", "Seen A Lot Of Things (feat. ksuuvi)", "xaviersobased", "xaviersobased")
+	play("listenbrainz", "Seen A Lot Of Things", "xaviersobased & ksuuvi", "xaviersobased & ksuuvi")
+	play("listenbrainz", "Other Song", "xaviersobased & ksuuvi", "xaviersobased & ksuuvi")
+	// the same listen also saved as already split, which the split makes a duplicate
+	n--
+	play("lastfm", "Other Song", "xaviersobased, ksuuvi", "xaviersobased", "ksuuvi")
+	if err := BackfillEntities(); err != nil {
+		t.Fatal(err)
+	}
+
+	// the featured-credits migration
+	tx, err := Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resplitArtistsTx(ctx, tx, user); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	credits := func(where string) [][]string {
+		rows, err := Pool.Query(ctx,
+			`SELECT ARRAY(SELECT a.name FROM unnest(h.artist_ids) WITH ORDINALITY u(id, i)
+				JOIN artists a ON a.id = u.id ORDER BY i)
+			FROM history h WHERE h.user_id = $1 AND `+where+` ORDER BY h.timestamp`, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all [][]string
+		for rows.Next() {
+			var names []string
+			rows.Scan(&names)
+			all = append(all, names)
+		}
+		return all
+	}
+	for _, got := range credits("platform = 'spotify'") {
+		if !slices.Equal(got, []string{"xaviersobased", "ksuuvi"}) {
+			t.Errorf("Spotify play featuring ksuuvi credits %q", got)
+		}
+	}
+
+	var combined int
+	Pool.QueryRow(ctx, "SELECT id FROM artists WHERE user_id = $1 AND name = 'xaviersobased & ksuuvi'", user).Scan(&combined)
+	if _, err := SplitArtist(user, combined, "xaviersobased", RemoveDuplicates); err != ErrNotSeveralArtists {
+		t.Errorf("splitting into one artist: %v, want ErrNotSeveralArtists", err)
+	}
+	removed, err := SplitArtist(user, combined, "xaviersobased, ksuuvi", AbortOnDuplicates)
+	if err != ErrDuplicatePlays || removed != 1 {
+		t.Fatalf("split with a duplicate: %d, %v; want 1, ErrDuplicatePlays", removed, err)
+	}
+	if removed, err = SplitArtist(user, combined, "xaviersobased, ksuuvi", RemoveDuplicates); err != nil || removed != 1 {
+		t.Fatalf("split: removed %d, %v", removed, err)
+	}
+	for _, got := range credits("platform = 'listenbrainz' OR song_name = 'Other Song'") {
+		if !slices.Equal(got, []string{"xaviersobased", "ksuuvi"}) {
+			t.Errorf("a play of the split artist credits %q", got)
+		}
+	}
+	var texts []string
+	rows, _ := Pool.Query(ctx, "SELECT DISTINCT artist FROM history WHERE user_id = $1 AND platform <> 'spotify'", user)
+	for rows.Next() {
+		var s string
+		rows.Scan(&s)
+		texts = append(texts, s)
+	}
+	if !slices.Equal(texts, []string{"xaviersobased, ksuuvi"}) {
+		t.Errorf("plays of the split artist read %q", texts)
+	}
+	if _, err := GetArtistById(combined); err == nil {
+		t.Error("the combined artist is still there")
+	}
+	var orphans int
+	Pool.QueryRow(ctx, `SELECT count(*) FROM history h LEFT JOIN songs s ON s.id = h.song_id
+		WHERE h.user_id = $1 AND (s.id IS NULL OR s.artist_id <> h.artist_id)`, user).Scan(&orphans)
+	if orphans != 0 {
+		t.Errorf("%d plays aren't filed under a song by their first artist", orphans)
+	}
+
+	// scrobbles still using the old name split the same way
+	names, err := LoadArtistNames(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names.Canonical("xaviersobased & ksuuvi"); got != "xaviersobased, ksuuvi" {
+		t.Errorf("a new scrobble by the old name reads %q", got)
+	}
+
+	// an artist renamed to a list (before renames could split) is split by re-crediting, and the
+	// name it was renamed from keeps meaning those artists
+	play("listenbrainz", "Third Song", "Duo & Pair", "Duo & Pair")
+	var duo int
+	Pool.QueryRow(ctx, "SELECT id FROM artists WHERE user_id = $1 AND name = 'Duo & Pair'", user).Scan(&duo)
+	if _, err := RenameArtist(user, duo, "Duo, Pair", RemoveDuplicates); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResplitArtists(user); err != nil {
+		t.Fatal(err)
+	}
+	if got := credits("song_name = 'Third Song'"); len(got) != 1 || !slices.Equal(got[0], []string{"Duo", "Pair"}) {
+		t.Errorf("play of an artist renamed to a list credits %q", got)
+	}
+	if names, _ := LoadArtistNames(user); !slices.Equal(names.Credits(names.Canonical("Duo & Pair"), "x"),
+		[]string{"Duo", "Pair"}) {
+		t.Error("the name the artist was renamed from no longer splits")
+	}
+
+	// one song in top tracks and on its page, whatever the title credits
+	top, err := GetTopTracks(user, 10, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(top) != 3 || top[0].SongName != "Seen A Lot Of Things" || top[0].Artist != "xaviersobased" || top[0].ListenCount != 3 {
+		t.Errorf("top tracks: %+v; want Seen A Lot Of Things by xaviersobased with 3 plays first", top)
+	}
+	xavier, _ := GetArtistByName(user, "xaviersobased")
+	songs, err := GetSongsByName(user, "Seen A Lot Of Things (feat. ksuuvi)", xavier.Id)
+	if err != nil || len(songs) != 2 || songs[0].Title != "Seen A Lot Of Things (feat. ksuuvi)" {
+		t.Errorf("song page finds %+v (%v); want both titles, the exact one first", songs, err)
+	}
+}

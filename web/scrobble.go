@@ -113,7 +113,7 @@ func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (i
 			continue
 		}
 
-		artistNames := names.Split(track.Artist)
+		artistNames := names.Credits(track.Artist, track.SongName)
 		var artistIds []int
 		for _, name := range artistNames {
 			artistId, _, err := db.GetOrCreateArtist(userId, name)

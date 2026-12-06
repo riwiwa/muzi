@@ -34,6 +34,8 @@ type SpotifyTrack struct {
 	Name      string    `json:"master_metadata_track_name"`
 	Artist    string    `json:"master_metadata_album_artist_name"`
 	Album     string    `json:"master_metadata_album_album_name"`
+
+	credits []string // the artists the play credits, worked out before Artist is made canonical
 }
 
 // Implements pgx.CopyFromSource for efficient bulk inserts.
@@ -84,7 +86,8 @@ func ImportSpotify(tracks []SpotifyTrack,
 		return
 	}
 	for i := range tracks {
-		tracks[i].Artist = names.Resolve(tracks[i].Artist)
+		tracks[i].credits = names.SingleCredits(tracks[i].Artist, tracks[i].Name)
+		tracks[i].Artist, _ = names.Single(tracks[i].Artist)
 	}
 
 	for batchStart < totalTracks {
@@ -251,12 +254,16 @@ func resolveArtistIds(userId int, tracks []SpotifyTrack) (map[string][]int, erro
 	artistIdMap := make(map[string][]int)
 
 	for _, track := range tracks {
-		artistId, _, err := db.GetOrCreateArtist(userId, track.Artist)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating artist %s: %v\n", track.Artist, err)
-			continue
+		var artistIds []int
+		for _, name := range track.credits {
+			artistId, _, err := db.GetOrCreateArtist(userId, name)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error creating artist %s: %v\n", name, err)
+				continue
+			}
+			artistIds = append(artistIds, artistId)
 		}
-		artistIdMap[createTrackKey(track)] = []int{artistId}
+		artistIdMap[createTrackKey(track)] = artistIds
 	}
 
 	return artistIdMap, nil

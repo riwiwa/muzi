@@ -120,13 +120,11 @@ func SaveScrobble(scrobble Scrobble) error {
 	}
 	var artistNames []string
 	if scrobble.SingleArtist {
-		scrobble.Artist = names.Resolve(scrobble.Artist)
-		if scrobble.Artist != "" {
-			artistNames = []string{scrobble.Artist}
-		}
+		artistNames = names.SingleCredits(scrobble.Artist, scrobble.SongName)
+		scrobble.Artist, _ = names.Single(scrobble.Artist)
 	} else {
 		scrobble.Artist = names.Canonical(scrobble.Artist)
-		artistNames = names.Split(scrobble.Artist)
+		artistNames = names.Credits(scrobble.Artist, scrobble.SongName)
 	}
 
 	exists, err := checkDuplicate(
@@ -502,7 +500,7 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 			p.album = *edit.Album
 		}
 
-		artistIds, err := getOrCreateArtists(userId, names.Split(p.artist))
+		artistIds, err := getOrCreateArtists(userId, names.Credits(p.artist, p.song))
 		if err != nil {
 			return updated, skipped, err
 		}
