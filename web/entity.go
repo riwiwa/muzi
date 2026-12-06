@@ -451,6 +451,66 @@ func editArtistHandler() http.HandlerFunc {
 	}
 }
 
+// Renames a song from an edit. When that needs the user's say, it answers 409 instead: when the
+// artist already has a song with that title on the album, with that song, and with how many plays
+// the change would remove as duplicates. merge carries their answer: "this" or "other" for the
+// song to keep, or "rename" to go ahead. Returns false if it has written a response.
+func renameSong(w http.ResponseWriter, song db.Song, title, merge string) bool {
+	if title == "" || title == song.Title {
+		return true
+	}
+	conflict := func(body map[string]any) bool {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(body)
+		return false
+	}
+
+	var err error
+	var removed int
+	var other db.Song
+	if merge == "this" || merge == "other" {
+		other, err = db.GetSongByKey(song.UserId, title, song.ArtistId, song.AlbumId)
+		if err == nil && other.Id == song.Id {
+			err = db.ErrSongNotFound
+		}
+	}
+	switch {
+	case err != nil:
+	case merge == "this":
+		_, err = db.MergeSongs(song.UserId, other.Id, song.Id, title, db.RemoveDuplicates)
+	case merge == "other":
+		_, err = db.MergeSongs(song.UserId, song.Id, other.Id, title, db.RemoveDuplicates)
+	case merge == "rename":
+		_, err = db.RenameSong(song.UserId, song.Id, title, db.RemoveDuplicates)
+	default:
+		removed, err = db.RenameSong(song.UserId, song.Id, title, db.AbortOnDuplicates)
+		if errors.Is(err, db.ErrDuplicatePlays) {
+			return conflict(map[string]any{"duplicates": removed})
+		}
+	}
+	if errors.Is(err, db.ErrSongTitleTaken) {
+		if other, err = db.GetSongByKey(song.UserId, title, song.ArtistId, song.AlbumId); err == nil {
+			removed, err = db.MergeSongs(song.UserId, song.Id, other.Id, title, db.CountDuplicates)
+		}
+		if err == nil {
+			plays, _ := db.GetSongStats(song.UserId, song.Id)
+			otherPlays, _ := db.GetSongStats(song.UserId, other.Id)
+			return conflict(map[string]any{
+				"conflict":   map[string]any{"name": other.Title, "plays": otherPlays},
+				"plays":      plays,
+				"duplicates": removed,
+			})
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error renaming song: %v\n", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return false
+	}
+	return true
+}
+
 func editSongHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		username := getLoggedInUsername(r)
@@ -474,17 +534,21 @@ func editSongHandler() http.HandlerFunc {
 			return
 		}
 
-		err = db.UpdateSong(songId, title, 0, spotifyId, musicbrainzId)
+		song, err := db.GetSongById(songId)
+		if err != nil {
+			http.Error(w, "Song not found", http.StatusNotFound)
+			return
+		}
+		if title == "" {
+			title = song.Title
+		}
+		err = db.UpdateSong(songId, song.DurationMs, spotifyId, musicbrainzId)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error updating song: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-
-		song, err := db.GetSongById(songId)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error getting song after update: %v\n", err)
-			http.Redirect(w, r, "/profile/"+username, http.StatusSeeOther)
+		if !renameSong(w, song, title, r.Form.Get("merge")) {
 			return
 		}
 
@@ -926,14 +990,14 @@ func songInlineEditHandler() http.HandlerFunc {
 				refreshImage("song", songId)
 			}
 		} else {
-			song, _ := db.GetSongById(songId)
-			updateErr = db.UpdateSong(
-				songId,
-				req.Value,
-				song.DurationMs,
-				song.SpotifyId,
-				song.MusicbrainzId,
-			)
+			song, err := db.GetSongById(songId)
+			if err != nil {
+				http.Error(w, "Song not found", http.StatusNotFound)
+				return
+			}
+			if !renameSong(w, song, req.Value, "") {
+				return
+			}
 		}
 
 		if updateErr != nil {
@@ -971,7 +1035,11 @@ func songBatchEditHandler() http.HandlerFunc {
 			return
 		}
 
-		song, _ := db.GetSongById(songId)
+		song, err := db.GetSongById(songId)
+		if err != nil {
+			http.Error(w, "Song not found", http.StatusNotFound)
+			return
+		}
 
 		title := song.Title
 		durationMs := song.DurationMs
@@ -991,10 +1059,14 @@ func songBatchEditHandler() http.HandlerFunc {
 			musicbrainzId = req.MusicbrainzId
 		}
 
-		updateErr := db.UpdateSong(songId, title, durationMs, spotifyId, musicbrainzId)
+		// other fields first, so a merge into another song can carry them over
+		updateErr := db.UpdateSong(songId, durationMs, spotifyId, musicbrainzId)
 		if updateErr != nil {
 			fmt.Fprintf(os.Stderr, "Error updating song: %v\n", updateErr)
 			http.Error(w, updateErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !renameSong(w, song, title, req.Merge) {
 			return
 		}
 

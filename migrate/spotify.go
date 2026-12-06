@@ -80,8 +80,12 @@ func ImportSpotify(tracks []SpotifyTrack,
 	// current one, so they match plays already saved
 	names, err := db.LoadArtistNames(userId)
 	var albums db.AlbumNames
+	var songs db.SongNames
 	if err == nil {
 		albums, err = db.LoadAlbumNames(userId)
+	}
+	if err == nil {
+		songs, err = db.LoadSongNames(userId)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading artist aliases: %v\n", err)
@@ -91,6 +95,8 @@ func ImportSpotify(tracks []SpotifyTrack,
 		return
 	}
 	for i := range tracks {
+		_, artists := names.Single(tracks[i].Artist)
+		tracks[i].Name = songs.For(artists, tracks[i].Name)
 		tracks[i].credits = names.SingleCredits(tracks[i].Artist, tracks[i].Name)
 		tracks[i].Artist, _ = names.Single(tracks[i].Artist)
 	}

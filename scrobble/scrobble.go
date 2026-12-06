@@ -122,12 +122,19 @@ func SaveScrobble(scrobble Scrobble) error {
 	if err != nil {
 		return err
 	}
+	songs, err := db.LoadSongNames(scrobble.UserId)
+	if err != nil {
+		return err
+	}
 	var artistNames []string
 	if scrobble.SingleArtist {
+		_, artists := names.Single(scrobble.Artist)
+		scrobble.SongName = songs.For(artists, scrobble.SongName)
 		artistNames = names.SingleCredits(scrobble.Artist, scrobble.SongName)
 		scrobble.Artist, _ = names.Single(scrobble.Artist)
 	} else {
 		scrobble.Artist = names.Canonical(scrobble.Artist)
+		scrobble.SongName = songs.For(names.Split(scrobble.Artist), scrobble.SongName)
 		artistNames = names.Credits(scrobble.Artist, scrobble.SongName)
 	}
 
@@ -497,6 +504,10 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 	if err != nil {
 		return 0, 0, err
 	}
+	songs, err := db.LoadSongNames(userId)
+	if err != nil {
+		return 0, 0, err
+	}
 
 	for _, p := range plays {
 		if edit.SongName != nil {
@@ -509,6 +520,7 @@ func EditScrobbles(userId int, ids []int, edit ScrobbleEdit) (updated, skipped i
 			p.album = *edit.Album
 		}
 
+		p.song = songs.For(names.Split(p.artist), p.song)
 		artistIds, err := getOrCreateArtists(userId, names.Credits(p.artist, p.song))
 		if err != nil {
 			return updated, skipped, err

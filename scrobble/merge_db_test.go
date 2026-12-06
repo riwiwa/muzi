@@ -160,3 +160,33 @@ func TestCommaArtistNames(t *testing.T) {
 		t.Errorf("plain list credited %q", got)
 	}
 }
+
+// After a song is renamed, a scrobble re-sent with its old title is the same play, not a new one
+func TestRenamedSongCatchesResentScrobbles(t *testing.T) {
+	dbtest.Setup(t)
+	user, _ := dbtest.CreateUser(t)
+	at := time.Date(2024, 12, 1, 12, 0, 0, 0, time.UTC)
+	s := Scrobble{UserId: user, SongName: "seen a lot of things", Artist: "xaviersobased", Album: "Xavier",
+		Timestamp: at, Platform: "listenbrainz"}
+	if err := SaveScrobble(s); err != nil {
+		t.Fatal(err)
+	}
+	var songId int
+	db.Pool.QueryRow(context.Background(), "SELECT song_id FROM history WHERE user_id = $1", user).Scan(&songId)
+	if _, err := db.RenameSong(user, songId, "Seen A Lot Of Things", db.AbortOnDuplicates); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveScrobble(s); err == nil || err.Error() != "duplicate scrobble" {
+		t.Errorf("re-sending the play with the old title: %v, want a duplicate", err)
+	}
+	s.Timestamp = at.Add(time.Hour)
+	if err := SaveScrobble(s); err != nil {
+		t.Fatal(err)
+	}
+	var titles []string
+	db.Pool.QueryRow(context.Background(),
+		"SELECT array_agg(DISTINCT song_name) FROM history WHERE user_id = $1", user).Scan(&titles)
+	if !slices.Equal(titles, []string{"Seen A Lot Of Things"}) {
+		t.Errorf("plays read %q, want only the new title", titles)
+	}
+}

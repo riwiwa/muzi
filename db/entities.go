@@ -406,8 +406,17 @@ func GetOrCreateSong(userId int, title string, artistId int, albumId int) (int, 
 		return 0, false, nil
 	}
 
-	var id int
+	// a title the user renamed or merged away is the song's current one
+	var current string
 	err := Pool.QueryRow(context.Background(),
+		"SELECT title FROM song_aliases WHERE user_id = $1 AND artist_id = $2 AND name = $3",
+		userId, artistId, title).Scan(&current)
+	if err == nil {
+		title = current
+	}
+
+	var id int
+	err = Pool.QueryRow(context.Background(),
 		`SELECT id FROM songs 
 		WHERE user_id = $1 AND title = $2 AND artist_id = $3 
 		AND (album_id = $4 OR (album_id IS NULL AND $4 IS NULL))`,
@@ -491,14 +500,16 @@ func GetSongByName(userId int, title string, artistId int) (Song, error) {
 	return song, nil
 }
 
-// Songs with this title, or the same one with or without credits ("(feat. X)"), exact matches
-// first; by the artist, unless artistId is 0
+// Songs with this title, or the same one with or without credits ("(feat. X)"), or the one a
+// former title was renamed to, exact matches first; by the artist, unless artistId is 0
 func GetSongsByName(userId int, title string, artistId int) ([]Song, error) {
 	base, _ := SplitTitle(title)
 	query := `SELECT id, user_id, title, artist_id, album_id, duration_ms, spotify_id, musicbrainz_id,
 			COALESCE(image_url, '')
-		FROM songs WHERE user_id = $1 AND (title = $2 OR ` + baseTitleSQL("title") + ` = $3)
-			AND ($4 = 0 OR artist_id = $4)
+		FROM songs WHERE user_id = $1 AND ($4 = 0 OR artist_id = $4) AND (title = $2
+			OR ` + baseTitleSQL("title") + ` = $3
+			OR title IN (SELECT sa.title FROM song_aliases sa WHERE sa.user_id = $1 AND sa.name = $2
+				AND ($4 = 0 OR sa.artist_id = $4)))
 		ORDER BY title = $2 DESC, id`
 	args := []interface{}{userId, title, base, artistId}
 
@@ -541,20 +552,14 @@ func GetSongsByName(userId int, title string, artistId int) ([]Song, error) {
 	return songs, nil
 }
 
-func UpdateSong(id int, title string, durationMs int, spotifyId, musicbrainzId string) error {
+// Updates a song's details; its title changes with RenameSong, which also renames its plays
+func UpdateSong(id int, durationMs int, spotifyId, musicbrainzId string) error {
 	_, err := Pool.Exec(context.Background(),
-		`UPDATE songs SET title = $1, duration_ms = $2, spotify_id = $3, musicbrainz_id = $4 WHERE id = $5`,
-		title, durationMs, spotifyId, musicbrainzId, id)
-	if err != nil {
-		return err
-	}
-	_, err = Pool.Exec(context.Background(),
-		`UPDATE history SET song_name = $1 WHERE song_id = $2`,
-		title, id)
+		`UPDATE songs SET duration_ms = $1, spotify_id = $2, musicbrainz_id = $3 WHERE id = $4`,
+		durationMs, spotifyId, musicbrainzId, id)
 	return err
 }
 
-// Sets a custom image for a song; an empty url hands it back to auto-fetching.
 func UpdateSongImage(id int, imageUrl string) error {
 	_, err := Pool.Exec(context.Background(),
 		`UPDATE songs SET
@@ -932,6 +937,9 @@ func mergeArtistsTx(ctx context.Context, tx pgx.Tx, userId, fromArtistId, toArti
 		{"dropping clashing album aliases", `DELETE FROM album_aliases a WHERE a.user_id = $1 AND a.artist_id = $2
 			AND EXISTS (SELECT 1 FROM album_aliases b WHERE b.user_id = $1 AND b.artist_id = $3 AND b.name = a.name)`, all},
 		{"moving album aliases", `UPDATE album_aliases SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
+		{"dropping clashing song aliases", `DELETE FROM song_aliases a WHERE a.user_id = $1 AND a.artist_id = $2
+			AND EXISTS (SELECT 1 FROM song_aliases b WHERE b.user_id = $1 AND b.artist_id = $3 AND b.name = a.name)`, all},
+		{"moving song aliases", `UPDATE song_aliases SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
 		{"deleting duplicate albums", `DELETE FROM albums f USING albums t
 			WHERE f.user_id = $1 AND f.artist_id = $2 AND t.user_id = $1 AND t.artist_id = $3 AND t.title = f.title`, all},
 		{"moving albums", `UPDATE albums SET artist_id = $3 WHERE user_id = $1 AND artist_id = $2`, all},
@@ -1076,21 +1084,40 @@ func rewritePlayArtists(ctx context.Context, tx pgx.Tx, userId int, names []stri
 		return 0, nil
 	}
 
-	_, err = tx.Exec(ctx,
+	return rewritePlays(ctx, tx, userId, "artist", ids, texts)
+}
+
+// Sets column (artist or song_name) of the plays ids to values, deleting all but one of any
+// plays that then read the same (same song title, artist and time: the same listen saved twice),
+// keeping one with a play length, then the first saved. Returns how many were deleted.
+func rewritePlays(ctx context.Context, tx pgx.Tx, userId int, column string, ids []int, values []string) (int, error) {
+	if column != "artist" && column != "song_name" {
+		return 0, fmt.Errorf("can't rewrite plays' %s", column)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	_, err := tx.Exec(ctx,
 		`CREATE TEMP TABLE play_rewrites ON COMMIT DROP AS
-		SELECT * FROM unnest($1::int[], $2::text[]) AS r(id, artist)`,
-		ids, texts)
+		SELECT * FROM unnest($1::int[], $2::text[]) AS r(id, value)`,
+		ids, values)
 	if err != nil {
 		return 0, err
 	}
 	// each rewritten play with any plays (rewritten or not) it would then read the same as
+	song, artist := "h.song_name", "COALESCE(r.value, h.artist)"
+	other := "h2.song_name = h.song_name AND r2.value = h.artist"
+	if column == "song_name" {
+		song, artist = "COALESCE(r.value, h.song_name)", "h.artist"
+		other = "r2.value = h.song_name AND h2.artist = h.artist"
+	}
 	tag, err := tx.Exec(ctx,
 		`WITH plays AS (
-			SELECT h.id, h.song_name, h.timestamp, COALESCE(r.artist, h.artist) AS artist, h.ms_played
+			SELECT h.id, `+song+` AS song_name, h.timestamp, `+artist+` AS artist, h.ms_played
 			FROM history h LEFT JOIN play_rewrites r ON r.id = h.id
 			WHERE h.user_id = $1 AND (r.id IS NOT NULL OR EXISTS (
 				SELECT 1 FROM play_rewrites r2 JOIN history h2 ON h2.id = r2.id
-				WHERE h2.song_name = h.song_name AND h2.timestamp = h.timestamp AND r2.artist = h.artist))
+				WHERE h2.timestamp = h.timestamp AND `+other+`))
 		), ranked AS (
 			SELECT id, row_number() OVER (PARTITION BY song_name, timestamp, artist
 				ORDER BY COALESCE(ms_played, 0) > 0 DESC, id) AS n
@@ -1101,7 +1128,7 @@ func rewritePlayArtists(ctx context.Context, tx pgx.Tx, userId int, names []stri
 	if err != nil {
 		return 0, fmt.Errorf("removing duplicates: %w", err)
 	}
-	_, err = tx.Exec(ctx, "UPDATE history h SET artist = r.artist FROM play_rewrites r WHERE h.id = r.id")
+	_, err = tx.Exec(ctx, "UPDATE history h SET "+column+" = r.value FROM play_rewrites r WHERE h.id = r.id")
 	if err != nil {
 		return 0, err
 	}

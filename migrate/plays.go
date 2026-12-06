@@ -40,8 +40,13 @@ func insertPlays(plays []Play, platform string, nearDuplicates time.Duration) (i
 	if err != nil {
 		return 0, err
 	}
+	songs, err := db.LoadSongNames(plays[0].UserId)
+	if err != nil {
+		return 0, err
+	}
 	for i := range plays {
 		plays[i].Artist = names.Canonical(plays[i].Artist)
+		plays[i].SongName = songs.For(names.Split(plays[i].Artist), plays[i].SongName)
 	}
 
 	artistIdMap, err := resolvePlayArtistIds(plays, names)

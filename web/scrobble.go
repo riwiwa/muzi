@@ -106,8 +106,13 @@ func insertScrobbles(ctx context.Context, userId int, tracks []ScrobbleTrack) (i
 	if err != nil {
 		return 0, err
 	}
+	songs, err := db.LoadSongNames(userId)
+	if err != nil {
+		return 0, err
+	}
 	for i := range tracks {
 		tracks[i].Artist = names.Canonical(tracks[i].Artist)
+		tracks[i].SongName = songs.For(names.Split(tracks[i].Artist), tracks[i].SongName)
 	}
 
 	artistIdMap := make(map[string][]int)
