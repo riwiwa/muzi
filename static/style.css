@@ -574,6 +574,37 @@ main {
 .heat-legend span:first-child { margin-right: 4px; }
 .heat-legend span:last-child { margin-left: 4px; }
 
+/* month view: the past five weeks as a calendar */
+.calendar {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 46px));
+  gap: 4px;
+}
+.cal-dow { font: 10px/1 var(--mono); color: var(--faint); text-align: center; padding-bottom: 2px; }
+.calendar .hc {
+  width: auto;
+  height: 40px;
+  border-radius: 6px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 5px 6px;
+}
+.calendar .hc span { font: 10px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+.calendar .hc.l1 span, .calendar .hc.l2 span { color: var(--text); }
+.calendar .hc.l3 span, .calendar .hc.l4 span { color: var(--accent-ink); }
+.calendar .hc.future span { color: var(--faint); }
+
+/* week view: the past seven days by hour */
+.hourgrid {
+  display: grid;
+  grid-template-columns: 34px repeat(24, 12px);
+  gap: 3px;
+  width: max-content;
+}
+.hg-hour { font: 10px/1 var(--mono); color: var(--faint); white-space: nowrap; height: 16px; }
+.hg-day { font: 10px/12px var(--mono); color: var(--faint); }
+
 .rhythm-stats {
   display: flex;
   flex-wrap: wrap;
@@ -1188,6 +1219,9 @@ code {
   .thumb { width: 40px; height: 40px; }
 
   .rhythm-stats { gap: 12px 22px; }
+  .hourgrid { grid-template-columns: 28px repeat(24, 10px); gap: 2px; }
+  .hourgrid .hc { width: 10px; height: 10px; }
+  .hg-day { line-height: 10px; }
   .rhythm-stats .stat b { font-size: 22px; }
 
   .feed-row { grid-template-columns: 40px minmax(0, 1fr) auto; gap: 10px; padding: 7px 4px; }

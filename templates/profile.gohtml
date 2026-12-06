@@ -22,10 +22,36 @@
   {{with .Rhythm}}
   <section class="block" id="rhythm">
     <header class="block-head">
-      <h2>Rhythm <em>· the past year</em></h2>
+      <h2>Rhythm <em>· the past {{.View}}</em></h2>
+      <div class="chips">
+        <div class="chip-group">
+          {{range rhythmViews}}
+          <a class="chip" aria-current="{{eq $.Rhythm.View .Key}}" href="{{withParams $.RawQuery "rhythm" .Key}}#rhythm">{{.Label}}</a>
+          {{end}}
+        </div>
+      </div>
     </header>
     <div class="rhythm">
       <div>
+        {{if eq .View "week"}}
+        <div class="heatmap-scroll">
+          <div class="hourgrid" role="img" aria-label="Plays per hour over the past week">
+            <span></span>
+            {{range $h := hours}}<span class="hg-hour">{{if eq (mod $h 6) 0}}{{hourLabel $h}}{{end}}</span>{{end}}
+            {{range .Days}}
+            <span class="hg-day">{{.Date.Format "Mon"}}</span>
+            {{range .Hours}}<i class="hc l{{.Level}}{{if .Future}} future{{end}}"{{if not .Future}} title="{{formatInt .Count}} plays · {{.Date.Format "Mon, Jan 2 · 3pm"}}"{{end}}></i>{{end}}
+            {{end}}
+          </div>
+        </div>
+        {{else if eq .View "month"}}
+        <div class="calendar" role="img" aria-label="Plays per day over the past month">
+          {{range $d := weekdays}}<span class="cal-dow">{{$d}}</span>{{end}}
+          {{range .Weeks}}{{range .Days}}
+          <i class="hc l{{.Level}}{{if .Future}} future{{end}}"{{if not .Future}} title="{{formatInt .Count}} plays · {{.Date.Format "Mon, Jan 2 2006"}}"{{end}}><span>{{if eq .Date.Day 1}}{{.Date.Format "Jan"}} {{end}}{{.Date.Day}}</span></i>
+          {{end}}{{end}}
+        </div>
+        {{else}}
         <div class="heatmap-scroll" data-scroll-end>
           <div class="heatmap" role="img" aria-label="Plays per day over the past year">
             {{range .Weeks}}
@@ -36,11 +62,12 @@
             {{end}}
           </div>
         </div>
+        {{end}}
         <div class="heat-legend" aria-hidden="true">
           <span>less</span><i class="hc"></i><i class="hc l1"></i><i class="hc l2"></i><i class="hc l3"></i><i class="hc l4"></i><span>more</span>
         </div>
         <div class="rhythm-stats">
-          <div class="stat"><b>{{formatInt .YearTotal}}</b><span>Plays</span></div>
+          <div class="stat"><b>{{formatInt .Total}}</b><span>Plays</span></div>
           <div class="stat"><b>{{.ActiveDays}}</b><span>Active days</span></div>
           <div class="stat"><b>{{.CurrentStreak}}</b><span>Day streak</span></div>
           <div class="stat"><b>{{.LongestStreak}}</b><span>Longest streak</span></div>
@@ -49,7 +76,7 @@
           {{end}}
         </div>
       </div>
-      <svg class="clock" viewBox="0 0 200 200" role="img" aria-label="Plays by hour of day{{if .PeakHour}}, peaking at {{.PeakHour}}{{end}}">
+      <svg class="clock" viewBox="0 0 200 200" role="img" aria-label="Plays by hour of day over the past {{.View}}{{if .PeakHour}}, peaking at {{.PeakHour}}{{end}}">
         <circle class="ring" cx="100" cy="100" r="30"/>
         <circle class="ring" cx="100" cy="100" r="88" stroke-dasharray="1 4"/>
         {{range .Clock}}

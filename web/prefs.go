@@ -1,8 +1,8 @@
 package web
 
 // Remembers how each logged-in user last set up the profile charts (period, custom range, grid or
-// chart view, and size for top artists, albums and tracks), so the choices survive reloads, new
-// logins and other devices. They're the viewer's own and apply to any profile they look at.
+// chart view, and size for top artists, albums and tracks, and the rhythm section's view), so the
+// choices survive reloads, new logins and other devices. They're the viewer's own and apply to any profile they look at.
 
 import (
 	"fmt"
@@ -67,6 +67,13 @@ func profileChartSettings(r *http.Request) url.Values {
 				q.Set(key, v)
 			}
 		}
+	}
+
+	// the rhythm section's view
+	if q.Has("rhythm") {
+		set("rhythm", q.Get("rhythm"))
+	} else if v, ok := saved["rhythm"]; ok {
+		q.Set("rhythm", v)
 	}
 
 	if changed {

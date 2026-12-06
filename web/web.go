@@ -53,6 +53,9 @@ var funcMap = template.FuncMap{
 	"dict":                dict,
 	"rank":                rank,
 	"periods":             periods,
+	"rhythmViews":         func() []periodOption { return rhythmViews },
+	"hours":               hours,
+	"weekdays":            func() []string { return weekdayInitials },
 	"limits":              limits,
 	"hourLabel":           hourLabel,
 }

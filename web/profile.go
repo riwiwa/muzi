@@ -245,7 +245,7 @@ func profilePageHandler() http.HandlerFunc {
 		}
 		profileData.History = inLocation(profileData.History, loc)
 		if pageInt == 1 {
-			profileData.Rhythm = buildRhythm(userId, loc, tz)
+			profileData.Rhythm = buildRhythm(userId, loc, tz, q.Get("rhythm"))
 		}
 		profileData.RawQuery = q.Encode()
 

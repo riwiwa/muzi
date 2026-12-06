@@ -1,8 +1,8 @@
 package web
 
-// Builds the profile's "rhythm" section: a year of daily plays as a heatmap, plays by hour of
-// day as a radial clock, and streaks. Everything is precomputed here so the template only
-// draws cells and SVG lines.
+// Builds the profile's "rhythm" section: daily plays as a heatmap (a year of weeks, or a month as a
+// calendar) or a week of plays by hour, plays by hour of day as a radial clock, and streaks.
+// Everything is precomputed here so the template only draws cells and SVG lines.
 
 import (
 	"fmt"
@@ -26,6 +26,12 @@ type HeatWeek struct {
 	MonthLabel string // set on the first week of each month
 }
 
+// A day of the week view, by hour
+type HourRow struct {
+	Date  time.Time
+	Hours []HeatCell // Date is the start of each hour
+}
+
 type ClockBar struct {
 	X1, Y1, X2, Y2 float64
 	Hour           int
@@ -34,10 +40,12 @@ type ClockBar struct {
 }
 
 type Rhythm struct {
+	View          string // "year", "month" or "week"
 	Weeks         []HeatWeek
+	Days          []HourRow // the week view
 	Clock         []ClockBar
 	PeakHour      string
-	YearTotal     int
+	Total         int
 	ActiveDays    int
 	CurrentStreak int
 	LongestStreak int
@@ -52,6 +60,7 @@ const (
 	clockMaxBar   = 58.0
 	clockMinBar   = 3.0
 	heatmapWeeks  = 53
+	calendarWeeks = 5
 	daysPerWeek   = 7
 	heatmapLevels = 4
 )
@@ -61,61 +70,125 @@ func startOfDay(t time.Time) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
 }
 
-// Builds the section in the user's timezone (tz is its IANA name, "" for the server's)
-func buildRhythm(userId int, loc *time.Location, tz string) *Rhythm {
+// The rhythm views; the first is the default
+var rhythmViews = []periodOption{{"year", "Year"}, {"month", "Month"}, {"week", "Week"}}
+
+func rhythmView(view string) string {
+	for _, v := range rhythmViews {
+		if v.Key == view {
+			return view
+		}
+	}
+	return rhythmViews[0].Key
+}
+
+// Builds the section in the user's timezone (tz is its IANA name, "" for the server's) for view:
+// the past year as weeks of days, the past month as a calendar, or the past week by hour. The
+// clock and stats cover the same days; the current streak counts back however far it goes in the
+// past year.
+func buildRhythm(userId int, loc *time.Location, tz, view string) *Rhythm {
+	view = rhythmView(view)
 	today := startOfDay(time.Now().In(loc))
 	// weeks run Sunday to Saturday, with the current week last
-	start := today.AddDate(0, 0, -int(today.Weekday())-(heatmapWeeks-1)*daysPerWeek)
+	yearStart := today.AddDate(0, 0, -int(today.Weekday())-(heatmapWeeks-1)*daysPerWeek)
 
-	hourly, err := db.GetHourlyPlayCounts(userId, start, tz)
+	hourly, err := db.GetHourlyPlayCounts(userId, yearStart, tz)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Cannot get hourly play counts: %v\n", err)
 		return nil
 	}
 
+	start, weeks := yearStart, heatmapWeeks
+	switch view {
+	case "month":
+		weeks = calendarWeeks
+		start = today.AddDate(0, 0, -int(today.Weekday())-(weeks-1)*daysPerWeek)
+	case "week":
+		start = today.AddDate(0, 0, -(daysPerWeek - 1))
+	}
+
+	yearDaily := make(map[time.Time]int)
 	daily := make(map[time.Time]int)
+	byLocalHour := make(map[time.Time]int)
 	var byHour [24]int
-	r := &Rhythm{}
+	r := &Rhythm{View: view}
 	for hour, count := range hourly {
 		local := hour.In(loc)
 		if tz != "" {
 			// already bucketed in the user's zone; keys are wall-clock times
 			local = time.Date(hour.Year(), hour.Month(), hour.Day(), hour.Hour(), 0, 0, 0, loc)
 		}
-		daily[startOfDay(local)] += count
-		byHour[local.Hour()] += count
-		r.YearTotal += count
-	}
-
-	thresholds := levelThresholds(daily)
-	for w := 0; w < heatmapWeeks; w++ {
-		var week HeatWeek
-		for d := 0; d < daysPerWeek; d++ {
-			day := start.AddDate(0, 0, w*daysPerWeek+d)
-			cell := HeatCell{Date: day, Count: daily[day], Future: day.After(today)}
-			for cell.Count > 0 && cell.Level < heatmapLevels && cell.Count >= thresholds[cell.Level] {
-				cell.Level++
-			}
-			if day.Day() == 1 || (w == 0 && d == 0) {
-				week.MonthLabel = day.Format("Jan")
-			}
-			week.Days = append(week.Days, cell)
-
-			if cell.Count > r.BusiestCount {
-				r.BusiestCount, r.BusiestDay = cell.Count, day
-			}
+		day := startOfDay(local)
+		yearDaily[day] += count
+		if day.Before(start) {
+			continue
 		}
-		r.Weeks = append(r.Weeks, week)
+		daily[day] += count
+		byLocalHour[time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), 0, 0, 0, loc)] += count
+		byHour[local.Hour()] += count
+		r.Total += count
 	}
-	// the first column's label would crowd the next month's when it starts mid-month
-	if len(r.Weeks) > 1 && r.Weeks[1].MonthLabel != "" {
-		r.Weeks[0].MonthLabel = ""
+
+	if view == "week" {
+		r.Days = buildWeek(byLocalHour, start, loc)
+	} else {
+		thresholds := levelThresholds(daily)
+		for w := 0; w < weeks; w++ {
+			var week HeatWeek
+			for d := 0; d < daysPerWeek; d++ {
+				day := start.AddDate(0, 0, w*daysPerWeek+d)
+				cell := HeatCell{Date: day, Count: daily[day], Future: day.After(today)}
+				cell.Level = level(cell.Count, thresholds)
+				if day.Day() == 1 || (w == 0 && d == 0) {
+					week.MonthLabel = day.Format("Jan")
+				}
+				week.Days = append(week.Days, cell)
+			}
+			r.Weeks = append(r.Weeks, week)
+		}
+		// the first column's label would crowd the next month's when it starts mid-month
+		if view == "year" && len(r.Weeks) > 1 && r.Weeks[1].MonthLabel != "" {
+			r.Weeks[0].MonthLabel = ""
+		}
+	}
+	for day, count := range daily {
+		if count > r.BusiestCount || (count == r.BusiestCount && day.After(r.BusiestDay)) {
+			r.BusiestCount, r.BusiestDay = count, day
+		}
 	}
 
 	r.ActiveDays = len(daily)
-	r.CurrentStreak, r.LongestStreak = streaks(daily, start, today)
+	r.CurrentStreak, _ = streaks(yearDaily, yearStart, today)
+	_, r.LongestStreak = streaks(daily, start, today)
 	r.Clock, r.PeakHour = buildClock(byHour)
 	return r
+}
+
+// The past week from start, a row of hours a day, shaded by quartiles of the hours with plays
+func buildWeek(byHour map[time.Time]int, start time.Time, loc *time.Location) []HourRow {
+	thresholds := levelThresholds(byHour)
+	now := time.Now().In(loc)
+	var days []HourRow
+	for d := 0; d < daysPerWeek; d++ {
+		day := start.AddDate(0, 0, d)
+		row := HourRow{Date: day}
+		for h := 0; h < 24; h++ {
+			hour := time.Date(day.Year(), day.Month(), day.Day(), h, 0, 0, 0, loc)
+			cell := HeatCell{Date: hour, Count: byHour[hour], Future: hour.After(now)}
+			cell.Level = level(cell.Count, thresholds)
+			row.Hours = append(row.Hours, cell)
+		}
+		days = append(days, row)
+	}
+	return days
+}
+
+func level(count int, thresholds [heatmapLevels]int) int {
+	l := 0
+	for count > 0 && l < heatmapLevels && count >= thresholds[l] {
+		l++
+	}
+	return l
 }
 
 // Splits active days' counts into quartiles, so one huge day doesn't wash out the rest
@@ -193,6 +266,18 @@ func buildClock(byHour [24]int) ([]ClockBar, string) {
 	}
 	return bars, hourLabel(peak)
 }
+
+// The hours of a day, for the week view's columns
+func hours() []int {
+	h := make([]int, 24)
+	for i := range h {
+		h[i] = i
+	}
+	return h
+}
+
+// The month view's column heads, Sunday first
+var weekdayInitials = []string{"S", "M", "T", "W", "T", "F", "S"}
 
 func hourLabel(h int) string {
 	return time.Date(2000, 1, 1, h, 0, 0, 0, time.Local).Format("3pm")
