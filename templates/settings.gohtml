@@ -15,7 +15,7 @@
     <div class="tab-panel active" id="profile">
       <div class="card">
         <h2>Profile picture</h2>
-        <p>JPEG, PNG, GIF or WebP, up to 5MB. Square images look best.</p>
+        <p>JPEG, PNG, GIF or WebP, up to 5MB. Square images look best. You can also paste an image, or a link to one.</p>
         {{if .PfpError}}<div class="login-error" style="margin-bottom: 14px">{{.PfpError}}</div>{{end}}
         <form method="POST" action="/settings/update-pfp" enctype="multipart/form-data">
           <div class="pfp-edit">
@@ -24,6 +24,7 @@
             </div>
             <div class="pfp-fields">
               <input type="file" name="file" accept="image/jpeg,image/png,image/gif,image/webp" required data-crop="cropper">
+              <input type="url" data-crop-link placeholder="…or paste an image or a link to one" aria-label="Image or link" autocomplete="off" class="js-only">
               <div class="row">
                 <button type="submit" class="no-js-only">Save picture</button>
                 <button type="submit" formaction="/settings/update-pfp?remove=1" formnovalidate>Use default</button>

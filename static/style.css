@@ -754,7 +754,7 @@ main {
 .btn-danger { color: var(--danger); }
 .btn-small { padding: 6px 12px; font-size: 13px; }
 
-input[type="text"], input[type="password"], input[type="number"], input[type="date"], input[type="datetime-local"],
+input[type="text"], input[type="url"], input[type="password"], input[type="number"], input[type="date"], input[type="datetime-local"],
 input[type="time"], input[type="file"], textarea, select {
   width: 100%;
   padding: 10px 12px;
@@ -863,6 +863,7 @@ code {
 .switch-row input { width: 18px; height: 18px; accent-color: var(--accent); margin: 0; }
 
 .js .no-js-only { display: none; }
+html:not(.js) .js-only { display: none; }
 
 /* move-and-crop dialog */
 .modal-overlay[hidden] { display: none; }
@@ -1251,7 +1252,7 @@ code {
   .modal-buttons .reset-image-btn { flex-basis: 100%; }
 
   /* iOS zooms the page when focusing inputs under 16px */
-  input[type="text"], input[type="password"], input[type="number"], input[type="date"], input[type="datetime-local"],
+  input[type="text"], input[type="url"], input[type="password"], input[type="number"], input[type="date"], input[type="datetime-local"],
   input[type="time"], textarea, select { font-size: 16px; }
 }
 

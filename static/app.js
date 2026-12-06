@@ -204,7 +204,7 @@
     var entity = editForm.dataset.entity;
     var data = {};
     $$('input, textarea', editForm).forEach(function (el) {
-      if (el.name) data[el.name] = el.value;
+      if (el.name && !el.hasAttribute('data-image-link')) data[el.name] = el.value;
     });
     if (merge) data.merge = merge;
     request('PATCH', '/api/' + entity + '/' + editForm.dataset.id + '/batch', data)
@@ -262,6 +262,15 @@
   if (editForm) {
     editForm.addEventListener('submit', function (e) {
       e.preventDefault();
+      // a link typed into the image field is used before the rest is saved
+      var link = $('input[data-image-link]', editForm);
+      if (link && link.value.trim() && artwork) {
+        useImage(artwork, imageFromLink(link.value.trim())).then(function () {
+          link.value = '';
+          saveEdit();
+        });
+        return;
+      }
       saveEdit();
     });
     // editing the name again drops a pending merge question
@@ -284,48 +293,109 @@
       .catch(function (err) { alert('Could not reset image: ' + err.message); });
   };
 
-  // ---------- image upload (owner only; the hero art is marked .editable-image) ----------
+  // ---------- images from a file, the clipboard or a link ----------
+
+  // the image a paste carries, as a file, or a link to one (fetched by the server, since most
+  // sites don't let other pages read their images); null if it has neither
+  function pastedImage(e) {
+    var data = e.clipboardData;
+    if (!data) return null;
+    var items = data.items || [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].kind === 'file' && items[i].type.indexOf('image/') === 0) {
+        return Promise.resolve(items[i].getAsFile());
+      }
+    }
+    var text = data.getData('text').trim();
+    return /^https?:\/\/\S+$/i.test(text) ? imageFromLink(text) : null;
+  }
+
+  function imageFromLink(link) {
+    return request('POST', '/api/fetch-image', { url: link }).then(function (res) { return res.blob(); });
+  }
+  window.muziPastedImage = pastedImage;
+  window.muziImageFromLink = imageFromLink;
+
+  // ---------- artwork (owner only; the hero art is marked .editable-image) ----------
+
+  function uploadImage(target, file) {
+    if (file.size > 5 * 1024 * 1024) { alert('Images must be under 5MB.'); return Promise.resolve(); }
+    var form = new FormData();
+    form.append('file', file, file.name || 'pasted');
+    target.style.opacity = '0.5';
+    return fetch('/api/upload/image', { method: 'POST', body: form, headers: { 'X-CSRF-Token': csrf() } })
+      .then(function (res) {
+        if (!res.ok) return res.text().then(function (t) { throw new Error(t); });
+        return res.json();
+      })
+      .then(function (uploaded) {
+        var url = '/api/' + target.dataset.entity + '/' + target.dataset.id + '/edit?field=' + target.dataset.field;
+        return request('PATCH', url, { value: uploaded.url }).then(function () { return uploaded.url; });
+      })
+      .then(function (src) {
+        var img = document.createElement('img');
+        img.src = src;
+        img.alt = '';
+        target.textContent = '';
+        target.appendChild(img);
+      })
+      .catch(function (err) { alert('Could not update image: ' + err.message); })
+      .finally(function () { target.style.opacity = ''; });
+  }
+
+  // an image, or a promise of one, for the artwork; a failed link fetch says why
+  function useImage(target, image) {
+    target.style.opacity = '0.5';
+    return Promise.resolve(image)
+      .then(function (file) { return uploadImage(target, file); })
+      .catch(function (err) {
+        target.style.opacity = '';
+        alert('Could not use that image: ' + err.message);
+      });
+  }
 
   function pickImage(target) {
     var input = document.createElement('input');
     input.type = 'file';
     input.accept = 'image/jpeg,image/png,image/gif,image/webp';
     input.onchange = function () {
-      var file = input.files[0];
-      if (!file) return;
-      if (file.size > 5 * 1024 * 1024) { alert('Images must be under 5MB.'); return; }
-
-      var form = new FormData();
-      form.append('file', file);
-      target.style.opacity = '0.5';
-      fetch('/api/upload/image', { method: 'POST', body: form, headers: { 'X-CSRF-Token': csrf() } })
-        .then(function (res) {
-          if (!res.ok) return res.text().then(function (t) { throw new Error(t); });
-          return res.json();
-        })
-        .then(function (uploaded) {
-          var url = '/api/' + target.dataset.entity + '/' + target.dataset.id + '/edit?field=' + target.dataset.field;
-          return request('PATCH', url, { value: uploaded.url }).then(function () { return uploaded.url; });
-        })
-        .then(function (src) {
-          var img = document.createElement('img');
-          img.src = src;
-          img.alt = '';
-          target.textContent = '';
-          target.appendChild(img);
-        })
-        .catch(function (err) { alert('Could not update image: ' + err.message); })
-        .finally(function () { target.style.opacity = ''; });
+      if (input.files[0]) uploadImage(target, input.files[0]);
     };
     input.click();
   }
 
+  var artwork = $('.editable-image');
   $$('.editable-image').forEach(function (el) {
     el.addEventListener('click', function () { pickImage(el); });
     el.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickImage(el); }
     });
   });
+  if (artwork) {
+    // pasting an image or a link anywhere but a text field sets the artwork
+    document.addEventListener('paste', function (e) {
+      if (isTyping(e.target)) return;
+      var image = pastedImage(e);
+      if (!image) return;
+      e.preventDefault();
+      useImage(artwork, image);
+    });
+    // the edit form's image field takes a pasted image or link, or a typed link on Enter
+    $$('input[data-image-link]').forEach(function (input) {
+      function done() { input.value = ''; }
+      input.addEventListener('paste', function (e) {
+        var image = pastedImage(e);
+        if (!image) return;
+        e.preventDefault();
+        useImage(artwork, image).then(done);
+      });
+      input.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' || !input.value.trim()) return;
+        e.preventDefault();
+        useImage(artwork, imageFromLink(input.value.trim())).then(done);
+      });
+    });
+  }
 
   // ---------- selecting plays to edit or delete (owner only) ----------
 
@@ -490,7 +560,8 @@
     var zoomInput = $('#cropZoom');
     var cropError = $('#cropError');
     var saveBtn = $('#cropSave');
-    var fileInput = null;
+    var fileInput = null; // the file field the image came from, if it did
+    var cropForm = null;  // the form the cropped image is sent with
     var objectUrl = null;
     // x/y: image's top-left corner relative to the stage, in screen px; scale: screen px per image px
     var st = { x: 0, y: 0, scale: 1, base: 1, w: 0, h: 0 };
@@ -525,11 +596,16 @@
 
     function zoomLevel() { return st.scale / st.base; }
 
-    function openCropper(input) {
-      var file = input.files[0];
+    // file: a picked, pasted or downloaded image; input: the file field it came from, if any
+    function openCropper(file, form, input) {
       if (!file) return;
-      if (file.type.indexOf('image/') !== 0) { alert('Please choose an image.'); input.value = ''; return; }
-      fileInput = input;
+      if (file.type.indexOf('image/') !== 0) {
+        alert('Please choose an image.');
+        if (input) input.value = '';
+        return;
+      }
+      fileInput = input || null;
+      cropForm = form;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       objectUrl = URL.createObjectURL(file);
       cropError.textContent = '';
@@ -560,8 +636,38 @@
     }
 
     $$('input[type="file"][data-crop]').forEach(function (input) {
-      input.addEventListener('change', function () { openCropper(input); });
+      input.addEventListener('change', function () { openCropper(input.files[0], input.form, input); });
     });
+
+    // an image pasted, or a link pasted or typed (then Enter), into a form's image field, or
+    // pasted anywhere outside a text field, is cropped the same way
+    var cropLinkInput = $('input[data-crop-link]');
+    function cropFrom(image) {
+      var form = cropLinkInput.form;
+      return Promise.resolve(image)
+        .then(function (file) { cropLinkInput.value = ''; openCropper(file, form); })
+        .catch(function (err) { alert('Could not use that image: ' + err.message); });
+    }
+    if (cropLinkInput) {
+      cropLinkInput.addEventListener('paste', function (e) {
+        var image = window.muziPastedImage(e);
+        if (!image) return;
+        e.preventDefault();
+        cropFrom(image);
+      });
+      cropLinkInput.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' || !cropLinkInput.value.trim()) return;
+        e.preventDefault();
+        cropFrom(window.muziImageFromLink(cropLinkInput.value.trim()));
+      });
+      document.addEventListener('paste', function (e) {
+        if (isTyping(e.target) || !cropper.hidden) return;
+        var image = window.muziPastedImage(e);
+        if (!image) return;
+        e.preventDefault();
+        cropFrom(image);
+      });
+    }
 
     // drag with mouse, touch or pen; two fingers pinch to zoom
     var pointers = {};
@@ -638,7 +744,7 @@
         if (!blob) { cropError.textContent = 'Could not crop that image.'; saveBtn.disabled = false; return; }
         var form = new FormData();
         form.append('file', blob, blob.type === 'image/webp' ? 'avatar.webp' : 'avatar.png');
-        fetch(fileInput.form.action, { method: 'POST', body: form, headers: { 'X-CSRF-Token': csrf() } })
+        fetch(cropForm.action, { method: 'POST', body: form, headers: { 'X-CSRF-Token': csrf() } })
           .then(function (res) {
             if (!res.ok) throw new Error(res.statusText);
             // the server redirects back to settings, with pfp_error set if it rejected the image

@@ -2,7 +2,6 @@ package web
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1431,42 +1430,39 @@ func saveUploadedImage(r *http.Request) (string, error) {
 	if header.Size > maxImageSize {
 		return "", fmt.Errorf("file exceeds 5MB limit")
 	}
-
-	sniff := make([]byte, 512)
-	n, _ := io.ReadFull(file, sniff)
-	ext, ok := imageTypes[http.DetectContentType(sniff[:n])]
-	if !ok {
-		return "", fmt.Errorf("unsupported image type; use JPEG, PNG, GIF or WebP")
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("could not read file")
+	data, ext, err := readImage(file)
+	if err != nil {
+		return "", err
 	}
 
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return "", fmt.Errorf("could not read file")
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("could not read file")
-	}
-	filename := hex.EncodeToString(hash.Sum(nil)) + ext
-
+	filename := fmt.Sprintf("%x%s", sha256.Sum256(data), ext)
 	uploadDir := config.Get().Storage.UploadsDir
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating upload dir: %v\n", err)
 		return "", fmt.Errorf("server error")
 	}
-	dst, err := os.Create(filepath.Join(uploadDir, filename))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating file: %v\n", err)
-		return "", fmt.Errorf("server error")
-	}
-	defer dst.Close()
-	if _, err := io.Copy(dst, file); err != nil {
+	if err := os.WriteFile(filepath.Join(uploadDir, filename), data, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "Error saving file: %v\n", err)
 		return "", fmt.Errorf("server error")
 	}
 	return "/files/uploads/" + filename, nil
+}
+
+// Reads an image of at most maxImageSize, returning it and the file extension for its type,
+// which is sniffed from its contents. Errors are safe to show to the user.
+func readImage(r io.Reader) ([]byte, string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxImageSize+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("could not read the image")
+	}
+	if len(data) > maxImageSize {
+		return nil, "", fmt.Errorf("images must be under 5MB")
+	}
+	ext, ok := imageTypes[http.DetectContentType(data)]
+	if !ok {
+		return nil, "", fmt.Errorf("unsupported image type; use JPEG, PNG, GIF or WebP")
+	}
+	return data, ext, nil
 }
 
 func imageUploadHandler() http.HandlerFunc {

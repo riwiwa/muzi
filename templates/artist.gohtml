@@ -43,7 +43,8 @@
         <label>Bio <textarea name="bio">{{.Artist.Bio}}</textarea></label>
         <label>Spotify ID <input type="text" name="spotify_id" value="{{.Artist.SpotifyId}}"></label>
         <label>MusicBrainz ID <input type="text" name="musicbrainz_id" value="{{.Artist.MusicbrainzId}}"></label>
-        <p class="modal-hint">Click the artwork to upload your own image.</p>
+        <label>Image <input type="url" name="image_link" data-image-link placeholder="Paste an image or a link to one" autocomplete="off"></label>
+        <p class="modal-hint">Click the artwork to upload your own image, or paste one or a link to one anywhere on the page.</p>
         <div id="mergePrompt" hidden>
           <p class="modal-hint" id="mergeText" role="alert"></p>
           <div class="modal-buttons">

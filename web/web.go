@@ -159,6 +159,7 @@ func Start() {
 	r.Post("/api/scrobble/delete", deleteScrobbleHandler())
 	r.Post("/api/scrobble/edit", editScrobblesHandler())
 	r.Post("/api/upload/image", imageUploadHandler())
+	r.Post("/api/fetch-image", fetchImageHandler())
 	r.Get("/search", searchHandler())
 	r.Get("/import", importPageHandler())
 	r.Post("/loginsubmit", loginSubmit)
