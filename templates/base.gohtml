@@ -86,13 +86,13 @@
 {{end}}
 
 {{/* Artwork or a placeholder: dict "url" "name" */}}
-{{define "art"}}{{if .url}}<img src="{{.url}}" alt="" loading="lazy" decoding="async">{{else}}<span class="art-ph" style="--h: {{hue .name}}" aria-hidden="true">{{initial .name}}</span>{{end}}{{end}}
+{{define "art"}}{{if .url}}<img src="{{.url}}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">{{else}}<span class="art-ph" style="--h: {{hue .name}}" aria-hidden="true">{{initial .name}}</span>{{end}}{{end}}
 
 {{/* Hero artwork: dict "url" "name" "vt" (view transition name) "round" "edit" "entity" "id" "field" */}}
 {{define "hero-art"}}
 <div class="hero-art{{if .round}} round{{end}}{{if .edit}} editable-image{{end}}" style="view-transition-name: {{.vt}}"
   {{if .edit}}data-entity="{{.entity}}" data-id="{{.id}}" data-field="{{.field}}" role="button" tabindex="0" title="Change image"{{end}}>
-  {{if .url}}<img src="{{.url}}" alt="{{.name}}" decoding="async">{{else}}<span class="art-ph" style="--h: {{hue .name}}" aria-hidden="true">{{initial .name}}</span>{{end}}
+  {{if .url}}<img src="{{.url}}" alt="{{.name}}" decoding="async" referrerpolicy="no-referrer">{{else}}<span class="art-ph" style="--h: {{hue .name}}" aria-hidden="true">{{initial .name}}</span>{{end}}
 </div>
 {{end}}
 

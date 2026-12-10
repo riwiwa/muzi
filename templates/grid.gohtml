@@ -43,7 +43,7 @@
       {{range .Items}}
       <a class="collage-cell" href="{{.Url}}" title="{{.Name}}{{if .Sub}} — {{.Sub}}{{end}} · {{formatInt .Plays}} plays"
         data-name="{{.Name}}" data-sub="{{.Sub}}" data-plays="{{formatInt .Plays}} plays" data-hue="{{hue .Name}}" data-initial="{{initial .Name}}">
-        {{if .ImageUrl}}<img src="{{.ImageUrl}}" alt="{{.Name}}" crossorigin="anonymous" decoding="async">{{else}}<span class="art-ph" style="--h: {{hue .Name}}" aria-hidden="true">{{initial .Name}}</span>{{end}}
+        {{if .ImageUrl}}<img src="{{.ImageUrl}}" alt="{{.Name}}" crossorigin="anonymous" decoding="async" referrerpolicy="no-referrer">{{else}}<span class="art-ph" style="--h: {{hue .Name}}" aria-hidden="true">{{initial .Name}}</span>{{end}}
         {{if $.Names}}<span class="collage-caption"><b>{{.Name}}</b>{{if .Sub}}<span>{{.Sub}}</span>{{end}}</span>{{end}}
       </a>
       {{end}}
