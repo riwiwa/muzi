@@ -2,7 +2,7 @@
   <section class="hero">
     {{/* the profile glows with the colors of your #1 artist */}}
     {{range $i, $a := .TopArtists}}{{if and (eq $i 0) $a.Artist.ImageUrl}}
-    <img class="hero-backdrop" src="{{$a.Artist.ImageUrl}}" alt="" aria-hidden="true">
+    <img class="hero-backdrop" src="{{$a.Artist.ImageUrl}}" alt="" aria-hidden="true" referrerpolicy="no-referrer">
     {{end}}{{end}}
     <div class="hero-art round">
       <img src="{{.Pfp}}" alt="{{.Username}}'s avatar" decoding="async">

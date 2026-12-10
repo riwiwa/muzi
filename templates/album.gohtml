@@ -1,7 +1,7 @@
 {{define "album"}}
   {{$owner := eq .LoggedInUsername .Username}}
   <section class="hero">
-    {{if .Album.CoverUrl}}<img class="hero-backdrop" src="{{.Album.CoverUrl}}" alt="" aria-hidden="true">{{end}}
+    {{if .Album.CoverUrl}}<img class="hero-backdrop" src="{{.Album.CoverUrl}}" alt="" aria-hidden="true" referrerpolicy="no-referrer">{{end}}
     {{template "hero-art" (dict "url" .Album.CoverUrl "name" .Album.Title "vt" (artName "album" .Album.Id)
       "edit" $owner "entity" "album" "id" .Album.Id "field" "cover_url")}}
     <div class="hero-text">
